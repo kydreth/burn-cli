@@ -1,38 +1,180 @@
 #!/usr/bin/env python3
-"""Fetch Claude model pricing from LiteLLM's price table and write pricing.json.
+"""Update burn_cli/pricing.json from Anthropic's official pricing page.
 
-The upstream file is fetched from a pinned commit so a later change to the
-LiteLLM repository cannot silently alter rates. Bump LITELLM_COMMIT (and the
-date comment) deliberately, review the printed diff, then confirm.
+Sources, in order of authority:
+
+1. Anthropic's pricing page (OFFICIAL_URL, Markdown). Always fetched; its
+   rates replace any other entry for the same model.
+2. LiteLLM's third-party price table, only with --litellm. It fills models
+   the official page does not list (older, retired ids) and never overrides
+   an official entry. It is pinned to a reviewed commit (LITELLM_COMMIT,
+   reviewed on LITELLM_COMMIT_DATE); pass --litellm-ref to fetch another
+   revision deliberately.
+
+Entries already in pricing.json that neither source lists are kept as they
+are ("legacy"). Only real rate changes are printed; the file is not rewritten
+when nothing changed. Afterwards the Claude Code logs are scanned and the
+script exits 3 if a model seen there is still unpriced.
+
+Exit codes: 0 ok · 1 fetch or parse error · 2 not written (declined)
+            3 a model seen in the logs is still unpriced
 """
 
 import argparse
 import json
+import re
 import sys
 import urllib.request
-from datetime import datetime, timezone
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-# Pinned 2026-10-06. Update deliberately; the diff printed below is the review step.
+REPO = Path(__file__).resolve().parent
+PRICING_FILE = REPO / "burn_cli" / "pricing.json"
+
+OFFICIAL_PAGE = "https://platform.claude.com/docs/en/about-claude/pricing"
+OFFICIAL_URL = OFFICIAL_PAGE + ".md"  # the same page as Markdown
+
+# Optional third-party table. The pin is explicit and dated; bump both together
+# after reviewing the diff this script prints.
 LITELLM_COMMIT = "191967c20781877d606885f03f50721ab825ba0a"
+LITELLM_COMMIT_DATE = "2026-10-06"
 LITELLM_URL_TEMPLATE = (
     "https://raw.githubusercontent.com/BerriAI/litellm/{ref}"
     "/model_prices_and_context_window.json"
 )
-PRICING_FILE = Path(__file__).resolve().parent / "burn_cli" / "pricing.json"
 
 FIELDS = ("input", "output", "cache_write", "cache_write_1h", "cache_read")
+RATES = FIELDS + ("long_prompt", "fast_multiplier")
+DATE_SUFFIX = re.compile(r"-\d{8}$")
+
+sys.path.insert(0, str(REPO))
+from burn_cli import lookup_in, _ZERO_COST_MODELS  # noqa: E402
 
 
-def fetch(url, timeout=15):
+class PageFormatError(Exception):
+    pass
+
+
+# ── Fetching ──────────────────────────────────────────────────────────────────
+def fetch_text(url, timeout=20):
+    req = urllib.request.Request(url, headers={"User-Agent": "burn-cli-update-pricing"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read().decode("utf-8", "replace")
+
+
+# ── Official page ─────────────────────────────────────────────────────────────
+_LINK = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+_PRICE = re.compile(r"\$\s*([0-9]+(?:\.[0-9]+)?)")
+_TIER = re.compile(r"\(for prompts (up to|over) ([0-9][0-9,]*) tokens\)", re.I)
+
+
+def _section(md, heading):
+    """Text from a Markdown heading (any level) to the next heading of that level or higher."""
+    m = re.search(r"^(#+)\s+" + re.escape(heading) + r"\s*$", md, re.M | re.I)
+    if not m:
+        raise PageFormatError(f"section {heading!r} not found")
+    level = len(m.group(1))
+    rest = md[m.end():]
+    end = re.search(r"^#{1,%d}\s" % level, rest, re.M)
+    return rest[:end.start()] if end else rest
+
+
+def _first_table(text):
+    rows = []
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("|"):
+            rows.append([c.strip() for c in line.strip("|").split("|")])
+        elif rows:
+            break
+    if len(rows) < 3:
+        raise PageFormatError("pricing table not found")
+    return rows[0], [r for r in rows[2:] if any(r)]  # skip the |---| separator
+
+
+def _col(header, *needles):
+    for i, h in enumerate(header):
+        low = h.lower()
+        if all(n in low for n in needles):
+            return i
+    raise PageFormatError(f"column {' '.join(needles)!r} not found in {header}")
+
+
+def model_id(display_name):
+    """'Claude Opus 4.1 ([retired …](…))' → 'claude-opus-4-1'."""
+    name = _LINK.sub(r"\1", display_name).split("(")[0]  # drop notes, nested parens included
+    name = re.sub(r"<[^>]+>", "", name).strip().lower()
+    return re.sub(r"[\s.]+", "-", name)
+
+
+def price(cell):
+    m = _PRICE.search(_LINK.sub(r"\1", cell))
+    return float(m.group(1)) if m else None
+
+
+def parse_official(md):
+    """Parse the official page into ({model: entry}, modifiers).
+
+    Raises PageFormatError when the page no longer looks like the format
+    this parser was written for, rather than writing partial rates.
+    """
+    header, rows = _first_table(_section(md, "Model pricing"))
+    cols = {
+        "input": _col(header, "input"),
+        "cache_write": _col(header, "5m"),
+        "cache_write_1h": _col(header, "1h"),
+        "cache_read": _col(header, "cache", "hit"),
+        "output": _col(header, "output"),
+    }
+    models = {}
+    for row in rows:
+        if len(row) < len(header):
+            continue
+        rates = {f: price(row[i]) for f, i in cols.items()}
+        mid = model_id(row[0])
+        if not mid.startswith("claude-") or any(v is None for v in rates.values()):
+            raise PageFormatError(f"unreadable pricing row: {row}")
+        tier = _TIER.search(_LINK.sub(r"\1", row[0]))
+        entry = models.setdefault(mid, {"source": "anthropic"})
+        if tier and tier.group(1).lower() == "over":
+            entry["long_prompt"] = dict(rates, above_tokens=int(tier.group(2).replace(",", "")))
+        else:
+            entry.update(rates)
+    for mid, entry in models.items():
+        if any(entry.get(f) is None for f in FIELDS):
+            raise PageFormatError(f"{mid}: only a long-prompt row was found")
+    if len(models) < 5:
+        raise PageFormatError(f"only {len(models)} models parsed")
+
+    # Fast mode: multiplier = fast input price / standard input price.
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:
-            return json.loads(resp.read())
-    except Exception as e:
-        print(f"error: fetch failed — {e}", file=sys.stderr)
-        sys.exit(1)
+        header, rows = _first_table(_section(md, "Fast mode pricing"))
+        ci, co = _col(header, "input"), _col(header, "output")
+        for row in rows:
+            mid = model_id(row[0])
+            fi, fo = price(row[ci]), price(row[co])
+            base = models.get(mid)
+            if base and fi and fo:
+                mult = round(fi / base["input"], 4)
+                if abs(fo / base["output"] - mult) > 1e-6:
+                    raise PageFormatError(f"{mid}: fast mode input/output ratios differ")
+                base["fast_multiplier"] = mult
+    except PageFormatError as e:
+        print(f"warning: fast mode prices not read ({e}); fast-mode turns stay unpriced",
+              file=sys.stderr)
+
+    modifiers = {}
+    try:
+        m = re.search(r"([0-9]+(?:\.[0-9]+)?)x multiplier", _section(md, "Data residency pricing"))
+        if m:
+            modifiers["inference_geo_us"] = float(m.group(1))
+    except PageFormatError:
+        pass
+    return models, modifiers
 
 
+# ── LiteLLM (optional) ────────────────────────────────────────────────────────
 def to_per_million(v):
     return round(v * 1_000_000, 6) if v is not None else None
 
@@ -51,35 +193,123 @@ def extract(data):
         if inp is None or out is None:
             skipped.append(key)
             continue
-        fresh[key] = {
+        e = {
             "input":          to_per_million(inp),
             "output":         to_per_million(out),
             "cache_write":    to_per_million(entry.get("cache_creation_input_token_cost")),
             "cache_write_1h": to_per_million(entry.get("cache_creation_input_token_cost_above_1hr")),
             "cache_read":     to_per_million(entry.get("cache_read_input_token_cost")),
         }
+        # A rate LiteLLM lacks stays absent: burn then reports turns that need
+        # it as unpriced instead of guessing.
+        fresh[key] = {k: v for k, v in e.items() if v is not None}
     return fresh, skipped
 
 
-def print_diff(old_models, fresh):
-    added   = sorted(set(fresh) - set(old_models))
-    removed = sorted(set(old_models) - set(fresh))
-    changed = sorted(k for k in set(fresh) & set(old_models) if fresh[k] != old_models[k])
-    if not (added or removed or changed):
-        return False
-    print("changes:")
+# ── Merge and diff ────────────────────────────────────────────────────────────
+def merge(existing, official, litellm=None):
+    """Return (merged models, report). Official wins; LiteLLM only fills gaps."""
+    merged = {k: dict(v, source=v.get("source", "legacy")) for k, v in existing.items()}
+    report = {"removed": {}, "litellm_superseded": 0, "litellm_kept_existing": 0}
+
+    for k, v in official.items():
+        merged[k] = dict(v)
+    # A dated alias (claude-x-20250101) would win the exact-match lookup over
+    # its official base entry; drop non-official aliases the official page covers.
+    for k in list(merged):
+        base = DATE_SUFFIX.sub("", k)
+        if base != k and base in official and merged[k].get("source") != "anthropic":
+            report["removed"][k] = base
+            del merged[k]
+
+    for k, v in (litellm or {}).items():
+        if lookup_in(official, k) is not None:
+            report["litellm_superseded"] += 1
+            continue
+        current = merged.get(k)
+        if current is not None and current.get("source") in ("anthropic", "manual"):
+            report["litellm_kept_existing"] += 1
+            continue
+        merged[k] = dict(v, source="litellm")
+    return merged, report
+
+
+def _fmt(entry):
+    parts = [f"{f}={entry.get(f)}" for f in FIELDS]
+    if entry.get("long_prompt"):
+        lp = entry["long_prompt"]
+        parts.append(f"above {lp['above_tokens']:,} tokens: "
+                     + " ".join(f"{f}={lp.get(f)}" for f in FIELDS))
+    if entry.get("fast_multiplier"):
+        parts.append(f"fast×{entry['fast_multiplier']}")
+    return "  ".join(parts)
+
+
+def diff(old, new, report):
+    """Return (lines, changed?). Entries whose rates did not change are counted,
+    not listed; a source tag added to an untagged entry is counted too."""
+    lines = []
+    added = sorted(set(new) - set(old))
+    common = set(new) & set(old)
+    changed = sorted(k for k in common if any(old[k].get(f) != new[k].get(f) for f in RATES))
+    retagged = sorted(k for k in common if k not in changed
+                      and old[k].get("source") != new[k].get("source"))
     for k in added:
-        p = fresh[k]
-        print(f"  + {k}  " + "  ".join(f"{f}={p.get(f)}" for f in FIELDS))
-    for k in removed:
-        print(f"  - {k}  (kept: manually added entries are never removed)")
+        lines.append(f"  + {k}  [{new[k].get('source')}]  {_fmt(new[k])}")
     for k in changed:
-        old, new = old_models[k], fresh[k]
-        fields = [f"{f}: {old.get(f)} → {new.get(f)}" for f in FIELDS if old.get(f) != new.get(f)]
-        print(f"  ~ {k}  {', '.join(fields)}")
-    return True
+        o, n = old[k], new[k]
+        fields = [f"{f}: {o.get(f)} → {n.get(f)}" for f in RATES if o.get(f) != n.get(f)]
+        if o.get("source") != n.get("source"):
+            fields.append(f"source: {o.get('source')} → {n.get('source')}")
+        lines.append(f"  ~ {k}  {', '.join(fields)}")
+    for k, base in sorted(report["removed"].items()):
+        lines.append(f"  - {k}  (dated alias; the official {base} entry covers it)")
+    unchanged = common - set(changed)
+    by_source = Counter(new[k].get("source", "legacy") for k in unchanged)
+    summary = ", ".join(f"{n} {src}" for src, n in sorted(by_source.items()))
+    lines.append(f"  rates unchanged: {len(unchanged)} entries ({summary or 'none'})")
+    if retagged:
+        lines.append(f"  source tag set on {len(retagged)} of them")
+    return lines, bool(added or changed or report["removed"] or retagged)
 
 
+# ── Log check ─────────────────────────────────────────────────────────────────
+def models_in_logs(projects_dir, days):
+    """Count assistant messages per model in logs touched in the last `days`."""
+    cutoff = (datetime.now(tz=timezone.utc) - timedelta(days=days)).timestamp()
+    seen, counts = set(), Counter()
+    for path in projects_dir.rglob("*.jsonl"):
+        try:
+            if path.stat().st_mtime < cutoff:
+                continue
+            with open(path, "r", errors="replace") as f:
+                for raw in f:
+                    if '"assistant"' not in raw or '"usage"' not in raw:
+                        continue
+                    try:
+                        obj = json.loads(raw)
+                    except json.JSONDecodeError:
+                        continue
+                    if obj.get("type") != "assistant":
+                        continue
+                    msg = obj.get("message") or {}
+                    key = (msg.get("id"), obj.get("requestId"))
+                    if msg.get("id") is not None and key in seen:
+                        continue
+                    seen.add(key)
+                    if msg.get("model"):
+                        counts[msg["model"]] += 1
+        except OSError:
+            continue
+    return counts
+
+
+def unpriced_in_logs(models, counts):
+    return {m: n for m, n in counts.items()
+            if m not in _ZERO_COST_MODELS and lookup_in(models, m) is None}
+
+
+# ── Main ──────────────────────────────────────────────────────────────────────
 def confirm(assume_yes):
     if assume_yes:
         return True
@@ -91,46 +321,111 @@ def confirm(assume_yes):
     return answer in ("y", "yes")
 
 
-def main():
+def main(argv=None):
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)  # keep stdout and stderr in order
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--yes", "-y", action="store_true",
                     help="Write without asking (the diff is still printed)")
-    ap.add_argument("--ref", default=LITELLM_COMMIT,
-                    help="LiteLLM git ref to fetch (default: pinned commit)")
-    args = ap.parse_args()
+    ap.add_argument("--official-file", metavar="PATH",
+                    help="Read the official pricing page from a saved Markdown file instead of fetching it")
+    ap.add_argument("--litellm", action="store_true",
+                    help="Also fetch LiteLLM's third-party table to fill models the official page lacks")
+    ap.add_argument("--litellm-ref", default=LITELLM_COMMIT,
+                    help=f"LiteLLM git ref (default: commit pinned {LITELLM_COMMIT_DATE})")
+    ap.add_argument("--logs", metavar="DIR", default=str(Path.home() / ".claude" / "projects"),
+                    help="Claude Code projects directory to check for unpriced models")
+    ap.add_argument("--days", type=int, default=30, help="Log window for the unpriced check (default: 30)")
+    ap.add_argument("--no-log-check", action="store_true", help="Skip the unpriced-model check")
+    args = ap.parse_args(argv)
 
-    url = LITELLM_URL_TEMPLATE.format(ref=args.ref)
-    print(f"fetching {url} ...")
-    fresh, skipped = extract(fetch(url))
+    try:
+        if args.official_file:
+            md = Path(args.official_file).read_text()
+            print(f"reading {args.official_file} ...")
+        else:
+            print(f"fetching {OFFICIAL_URL} ...")
+            md = fetch_text(OFFICIAL_URL)
+        official, modifiers = parse_official(md)
+    except (OSError, ValueError, PageFormatError) as e:
+        print(f"error: official pricing not read — {e}", file=sys.stderr)
+        return 1
+    print(f"official: {len(official)} models")
+
+    litellm = None
+    litellm_url = None
+    if args.litellm:
+        litellm_url = LITELLM_URL_TEMPLATE.format(ref=args.litellm_ref)
+        print(f"fetching {litellm_url} ...")
+        try:
+            litellm, skipped = extract(json.loads(fetch_text(litellm_url)))
+        except (OSError, ValueError) as e:
+            print(f"error: LiteLLM fetch failed — {e}", file=sys.stderr)
+            return 1
 
     existing = {}
     if PRICING_FILE.exists():
         try:
             existing = json.loads(PRICING_FILE.read_text())
-        except json.JSONDecodeError:
-            pass
+        except json.JSONDecodeError as e:
+            print(f"warning: ignoring unreadable {PRICING_FILE.name}: {e}", file=sys.stderr)
     old_models = {k: v for k, v in existing.items() if not k.startswith("_")}
 
-    if not print_diff(old_models, fresh):
-        print("no changes")
-        return
+    merged, report = merge(old_models, official, litellm)
+    lines, changed = diff(old_models, merged, report)
+    print("changes:" if changed else "no rate changes:")
+    print("\n".join(lines))
+    if litellm is not None:
+        print(f"  litellm: {report['litellm_superseded']} entries superseded by official rates, "
+              f"{report['litellm_kept_existing']} left to existing official/manual entries")
 
-    if not confirm(args.yes):
-        print("aborted; pricing.json unchanged")
-        sys.exit(2)
+    effective = old_models
+    status = 0
+    if changed:
+        if confirm(args.yes):
+            today = datetime.now(tz=timezone.utc)
+            out = {k: v for k, v in existing.items() if k.startswith("_") and k != "_source"}
+            sources = dict(out.get("_sources") or {})
+            sources["anthropic"] = {
+                "url": OFFICIAL_PAGE,
+                "retrieved": today.strftime("%Y-%m-%d"),
+                "note": "Official first-party Claude API rates, $ per million tokens. Win over every other source.",
+            }
+            if litellm_url:
+                sources["litellm"] = {
+                    "url": litellm_url, "ref": args.litellm_ref,
+                    "pinned_on": LITELLM_COMMIT_DATE if args.litellm_ref == LITELLM_COMMIT else None,
+                    "note": "Third-party table; fills only models the official page does not list.",
+                }
+            sources.setdefault("legacy", {"note": "Entries kept from earlier versions of this file; "
+                                                  "not on the current official page."})
+            out["_sources"] = sources
+            if modifiers:
+                out["_modifiers"] = dict(modifiers, source="anthropic")
+            out["_updated"] = today.strftime("%Y-%m-%dT%H:%M:%SZ")
+            out.update(merged)
+            PRICING_FILE.write_text(json.dumps(out, indent=2, sort_keys=True) + "\n")
+            print(f"wrote {len(merged)} models to {PRICING_FILE.name}")
+            effective = merged
+        else:
+            print("not written; pricing.json unchanged")
+            status = 2
 
-    # Merge: keep every existing entry (manually added models survive),
-    # fresh data wins on key conflicts.
-    merged = dict(existing)
-    merged.update(fresh)
-    merged["_updated"] = datetime.now(tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    merged["_source"] = url
-
-    PRICING_FILE.write_text(json.dumps(merged, indent=2, sort_keys=True) + "\n")
-    print(f"wrote {len(fresh)} models to {PRICING_FILE}")
-    if skipped:
-        print(f"skipped {len(skipped)} entries missing input/output cost")
+    if not args.no_log_check:
+        logs = Path(args.logs).expanduser()
+        if logs.is_dir():
+            missing = unpriced_in_logs(effective, models_in_logs(logs, args.days))
+            if missing:
+                detail = ", ".join(f"{m} ({n} msgs)" for m, n in sorted(missing.items()))
+                print(f"\nERROR: still unpriced after this update — {detail}.\n"
+                      f"  burn will report their tokens as unpriced. Add an entry to "
+                      f"{PRICING_FILE.name} by hand, or try --litellm.", file=sys.stderr)
+                return 3
+            print(f"log check: every model seen in the last {args.days} days is priced")
+        else:
+            print(f"log check skipped: {logs} not found")
+    return status
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
