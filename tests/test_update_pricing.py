@@ -209,5 +209,36 @@ class Extract(unittest.TestCase):
         self.assertIn("{ref}", up.LITELLM_URL_TEMPLATE)
 
 
+class PricingFile(unittest.TestCase):
+    """The shipped pricing.json: official rates for every model seen in the
+    operator's logs on 2026-12-14."""
+
+    def setUp(self):
+        self.pricing = json.loads((REPO_ROOT / "burn_cli" / "pricing.json").read_text())
+
+    def test_logged_models_have_official_rates(self):
+        for model in ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2",
+                      "claude-opus-5", "claude-sonnet-5", "claude-fable-5-1", "claude-fable-5",
+                      "claude-sonnet-4-6", "claude-opus-4-7", "claude-opus-4-8", "claude-haiku-4-5"):
+            entry = self.pricing.get(model)
+            self.assertIsNotNone(entry, model)
+            self.assertEqual(entry.get("source"), "anthropic", model)
+            for f in up.FIELDS:
+                self.assertIsInstance(entry.get(f), (int, float), f"{model}.{f}")
+
+    def test_spot_rates_from_the_official_page(self):
+        p = self.pricing
+        self.assertEqual([p["claude-fable-5-2"][f] for f in up.FIELDS], [8.0, 40.0, 10.0, 16.0, 0.2])
+        self.assertEqual([p["claude-opus-5-5"][f] for f in up.FIELDS], [4.0, 20.0, 5.0, 8.0, 0.2])
+        self.assertEqual(p["claude-sonnet-5-5"]["cache_read"], 0.1)
+        self.assertEqual(p["claude-haiku-5-5"]["long_prompt"]["above_tokens"], 100_000)
+
+    def test_source_note_and_date(self):
+        src = self.pricing["_sources"]["anthropic"]
+        self.assertEqual(src["url"], "https://platform.claude.com/docs/en/about-claude/pricing")
+        self.assertRegex(src["retrieved"], r"^\d{4}-\d{2}-\d{2}$")
+        self.assertNotIn("_source", self.pricing)
+
+
 if __name__ == "__main__":
     unittest.main()
