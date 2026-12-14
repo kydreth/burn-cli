@@ -74,14 +74,19 @@ branch, cumulative cost, burn rate over the last 60 minutes, age, model.
 **TODAY** — per-project cost bars for the current UTC day with total tokens,
 cache hit rate and output tokens, then a `BURN RATE` line with the combined
 $/hour over the last 60 minutes and a projected end-of-day total (today so far
-+ current rate × hours left). If any model had no pricing, an explicit
-`⚠ … tokens unpriced` line names it and every affected figure carries a `+?`.
++ current rate × hours left). If any model had no pricing, a `⚠` line names
+it with the unpriced share of today's tokens, and every figure that leaves
+those tokens out says how many: `$240.23 + 576K unpriced` (or `— + 3K
+unpriced` when nothing in the row could be priced). Burn rates that skip
+unpriced turns read `≥$x/h`. A figure with no marker is complete.
 
 **MODELS** — messages, tokens, cost and share of spend per model id, with an
 `unpriced` row for anything missing from the price table.
 
 **CACHE** — cache hit rate, the 5-minute vs 1-hour split of cache writes, and
-what the same work would have cost with no prompt cache.
+what the same work would have cost with no prompt cache. With unpriced
+turns, both dollar figures carry the unpriced count and `saved` is marked
+`on priced turns`, since it compares only turns that have a price.
 
 **BY TASK** — with `--by-task`: cost grouped by task id (see below).
 
@@ -96,28 +101,78 @@ red ≥ $20.
 ## How costs are calculated
 
 Claude Code logs one JSONL line per content block of an assistant message
-and repeats the message's `usage` on each line. burn counts each
-message once (deduplicated on `message.id` + `requestId`) and prices five
-buckets per message:
+and repeats the message's `usage` on each line; while a reply streams, an
+early line can carry a partial `output_tokens`. burn counts each message
+once, keyed on `message.id` + `requestId`, keeping the largest value of each
+field across its lines. When a session is resumed or forked, Claude Code
+copies its history into a new file; a message found in several files is
+counted once, in the earliest session. Each message is priced in five
+buckets:
 
 | Bucket | Field in log | Rate |
 |---|---|---|
 | Fresh input | `input_tokens` | `input` |
 | Cache write, 5 min | `cache_creation.ephemeral_5m_input_tokens` | `cache_write` |
-| Cache write, 1 hour | `cache_creation.ephemeral_1h_input_tokens` | `cache_write_1h` (2× `cache_write` if absent) |
+| Cache write, 1 hour | `cache_creation.ephemeral_1h_input_tokens` | `cache_write_1h` |
 | Cache read | `cache_read_input_tokens` | `cache_read` |
 | Output | `output_tokens` | `output` |
+
+Three official modifiers apply when the log shows them:
+
+- **Long prompts.** Claude Haiku 5.5 bills every bucket at higher rates when
+  the prompt (input + cache reads + cache writes) is over 100,000 tokens
+  (`long_prompt` in the entry).
+- **Fast mode.** `usage.speed == "fast"` multiplies by the entry's
+  `fast_multiplier`.
+- **US-only inference.** `usage.inference_geo == "us"` multiplies by
+  `_modifiers.inference_geo_us` (1.1).
 
 Every turn is attributed to the UTC day it happened and to the model that
 produced it, so a session that runs past midnight is split correctly.
 
-Rates live in `burn_cli/pricing.json` ($ per million tokens) and are
-refreshed with `./update-pricing`, which fetches a pinned commit of LiteLLM's
-price table, prints a diff and asks before writing (`--yes` to skip the
-prompt). There is **no fallback rate**: a model missing from the table is
-counted but reported as *unpriced*, with a one-time warning on stderr, so a
-dollar figure is never silently wrong. The pseudo-model `<synthetic>` that
-Claude Code logs for local turns is zero-cost.
+There is **no fallback rate**. A model missing from the table, an entry
+without a rate the message needs (for example `cache_write_1h`), or fast
+mode on a model with no `fast_multiplier` makes that message *unpriced*: its
+tokens are counted, a one-time warning goes to stderr, and every figure that
+leaves them out says how many. A dollar figure is never silently wrong. The
+pseudo-model `<synthetic>` that Claude Code logs for local turns is
+zero-cost.
+
+## Updating prices
+
+Rates live in `burn_cli/pricing.json` ($ per million tokens). Every entry
+records its `source`, and `_sources` records where and when each source was
+read.
+
+```bash
+./update-pricing            # official page, diff, confirm, then check the logs
+./update-pricing --litellm  # also fill models the official page does not list
+```
+
+1. **Official rates first.** The script reads Anthropic's pricing page
+   (<https://platform.claude.com/docs/en/about-claude/pricing>, as Markdown):
+   input, output, 5-minute and 1-hour cache writes and cache reads for every
+   model, plus the Haiku long-prompt tier, fast-mode and US-inference
+   multipliers. These replace any other entry for the same model. If the page
+   format is not recognised, the script stops and writes nothing.
+2. **Third-party table, optional.** With `--litellm` it also reads LiteLLM's
+   price table at a commit pinned on a recorded date (`LITELLM_COMMIT`,
+   `LITELLM_COMMIT_DATE` in the script; `--litellm-ref` to choose another).
+   It only adds models the official page does not list and never overrides
+   an official or `"source": "manual"` entry.
+3. **Review.** Only rate changes are listed; unchanged entries are one count
+   line. Dated aliases (`claude-x-20250101`) that would shadow an official
+   base entry are removed. You are asked before anything is written
+   (`--yes` to skip; off a TTY it refuses without `--yes`). Nothing is
+   written when no rate changed.
+4. **Log check.** It then scans `~/.claude/projects` (`--logs`, `--days 30`)
+   and exits **3** with an `ERROR` line if a model seen there is still
+   unpriced. Add that entry by hand (`"source": "manual"`) or try
+   `--litellm`.
+
+Exit codes: 0 ok, 1 fetch or parse error, 2 declined, 3 unpriced models
+remain. `--official-file PATH` reads a saved copy of the page instead of
+fetching it.
 
 ### Subagents
 
@@ -150,9 +205,16 @@ regex (first capture group = id) with `task_id_pattern` in the config file.
 Code's `.claude/worktrees/<name>` directories and sibling worktrees named
 `<repo>-<id>-wt` are folded into their parent project automatically.
 
+A repository nested inside another one (its own `.git`, for example
+`workspace/flutter`) is its own project, and its worktrees fold into it. To
+report it under the outer repository, add a rule such as
+`{"pattern": "^workspace/flutter$", "replace": "git/workspace"}`.
+
 ## JSON output
 
-`--json` prints one object: `today` (cost, unpriced tokens, burn rate,
+`--json` prints one object: `pricing` (source and date of the rates),
+`unpriced_models` (non-empty means every cost is a lower bound; each bucket
+has `unpriced_tokens`), `today` (cost, unpriced tokens, burn rate,
 projection, budget status), `cache`, and arrays `sessions`, `projects`,
 `days`, `models`, `tasks`, all restricted to the active window. `first_task`
 is included only with `--tasks`; `--redact` applies to JSON too.

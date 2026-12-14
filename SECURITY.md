@@ -2,7 +2,7 @@
 
 **Subject:** burn — Claude Code usage and cost dashboard (`burn-cli`)  
 **Scope:** `burn_cli/` (Python package), `update-pricing` (Python script), `burn_cli/pricing.json`  
-**Data sources:** `~/.claude/projects/**/*.jsonl` (local, read-only); one pinned GitHub raw URL, fetched only when `update-pricing` is run
+**Data sources:** `~/.claude/projects/**/*.jsonl` (local, read-only); Anthropic's pricing page and, with `--litellm`, one pinned GitHub raw URL, fetched only when `update-pricing` is run
 
 ---
 
@@ -10,15 +10,17 @@
 
 burn reads files written by Claude Code on the local machine and renders
 them to a terminal. It makes no network connections at runtime. `update-pricing`
-makes one outbound HTTPS fetch on demand.
+makes one outbound HTTPS fetch on demand (`platform.claude.com`), or two with
+`--litellm` (`raw.githubusercontent.com`), and reads the local session logs to
+check that every model in them is priced.
 
 The primary attack surface is untrusted content in the JSONL session files:
 string fields written by Claude Code that could contain attacker-controlled
 values via prompt injection (branch names, working directories, the user's
 first prompt).
 
-A secondary surface is the `update-pricing` fetch: a compromised upstream
-repository or CDN incident could deliver poisoned pricing data.
+A secondary surface is the `update-pricing` fetch: a changed or compromised
+pricing page, upstream repository or CDN could deliver wrong pricing data.
 
 A third concern is not an attack but a leak: the dashboard can display the
 first prompt of each session, and screenshots of it travel.
@@ -40,7 +42,7 @@ vulnerability classes reported against that category, and their status here:
 | ReDoS via user-supplied project filter | No | `--project` is a plain substring match; config regexes are the user's own |
 | Config-directory environment-variable override | No | `~/.claude/projects/` is hard-coded |
 | Terminal injection via dashboard output | Yes | **Fixed** — `_sanitize()` on every JSONL-sourced string |
-| Unvalidated upstream pricing fetch | Yes | **Fixed** — pinned commit, mandatory diff review |
+| Unvalidated upstream pricing fetch | Yes | **Fixed** — official source first, strict parser, mandatory diff review, third-party table pinned |
 | World-readable cache file | Informational | `pricing.json` contains public rates only |
 
 ---
@@ -63,9 +65,10 @@ added by hand survive a refresh.
 
 ### 3. `update-pricing` wrote without showing a diff — Fixed
 
-The script prints added / removed / changed entries with old and new values.
-On a TTY it asks for confirmation; off a TTY it refuses unless `--yes` is
-passed. Nothing is written when there are no changes.
+The script prints added / removed / changed entries with old and new values;
+entries whose rates did not change are a single count line, so the review is
+not buried in noise. On a TTY it asks for confirmation; off a TTY it refuses
+unless `--yes` is passed. Nothing is written when no rate changed.
 
 ### 4. Silent fallback pricing — Fixed
 
@@ -73,8 +76,12 @@ Earlier versions priced any unrecognised model at Sonnet rates with no
 warning, and a longest-prefix match let a short key like `"claude"` in
 `pricing.json` override every unknown model. Both are gone: lookup is exact
 match → date-suffix strip → *unpriced*. Unpriced tokens are counted, warned
-about once per model on stderr, and marked `+?` on every figure that
-includes them. The fallback rate constant no longer exists.
+about once per model on stderr, and every figure that leaves them out says
+so with the count (`$240.23 + 576K unpriced`). The fallback rate constant no
+longer exists. A known model whose entry lacks a rate a message needs (for
+example `cache_write_1h`) is also unpriced and warned about; earlier versions
+billed missing 1-hour writes at twice the 5-minute rate and missing cache
+rates at $0.
 
 ### 5. `import re` in a hot function — Fixed
 
@@ -82,10 +89,14 @@ Hoisted to module level.
 
 ### 6. Upstream pricing fetch without integrity check — Fixed
 
-`update-pricing` now fetches from a pinned commit SHA
-(`LITELLM_COMMIT`), not a moving branch. Bumping the pin is a deliberate
-edit, and the diff review in finding 3 is the human check on the new
-content. TLS is verified by `urllib` as before.
+The primary source is Anthropic's own pricing page over verified TLS. It is
+a live page, not pinned, so the parser is strict: every model row must yield
+all five rates, and a page it does not recognise aborts the run instead of
+writing partial data. The diff review in finding 3 is the human check on
+every change. The third-party LiteLLM table is opt-in (`--litellm`), may only
+fill models the official page does not list, and is fetched from a commit
+SHA pinned on a recorded date (`LITELLM_COMMIT`, `LITELLM_COMMIT_DATE`), not
+a moving branch.
 
 ### 7. `pricing.json` is world-readable — Informational
 
