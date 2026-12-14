@@ -688,15 +688,27 @@ def restrict_sessions(sessions, since):
     return out
 
 # ── Display helpers ───────────────────────────────────────────────────────────
-UNPRICED_MARK = "+?"  # appended to a cost when some of its tokens had no pricing
+COST_W = 9  # width of a right-aligned cost column ("$1234.56")
 
-COST_W = 9  # width of a right-aligned cost column ("$1234.56" + marker)
+def unpriced_mark(unpriced_tokens):
+    """Suffix for a figure that is a lower bound: how many tokens it leaves out."""
+    return f" + {fmt_tokens(unpriced_tokens)} unpriced" if unpriced_tokens else ""
 
-def fmt_cost(d, unpriced=False, width=COST_W):
+def mark_width(unpriced_counts):
+    """Column width that fits the widest unpriced suffix (0 when all are priced)."""
+    return max((len(unpriced_mark(n)) for n in unpriced_counts), default=0)
+
+def fmt_cost(d, unpriced=0, width=COST_W, mark_w=None):
     """Format a dollar figure, right-aligned to `width` (0 = no padding).
-    `unpriced` truthy appends a marker so a partial figure is never mistaken
-    for a complete one."""
-    if d < 0.01:
+
+    `unpriced` is the number of tokens the figure leaves out because their
+    model had no price. When non-zero the figure is a lower bound and says so:
+    "$240.23 + 576K unpriced" ("—" if nothing at all was priced). `mark_w`
+    pads the suffix so later table columns stay aligned.
+    """
+    if unpriced and d == 0:
+        color, text = GRAY, "—"
+    elif d < 0.01:
         color, text = GRAY, "<$0.01"
     elif d < 1.0:
         color, text = GREEN, f"${d:.3f}"
@@ -704,15 +716,20 @@ def fmt_cost(d, unpriced=False, width=COST_W):
         color, text = YELLOW, f"${d:.2f}"
     else:
         color, text = (ORANGE if d < 20 else RED), f"${d:.2f}"
-    mark = UNPRICED_MARK if unpriced else ""
-    pad = " " * max(0, width - len(text) - len(mark))
-    return pad + c(color, text) + (c(RED, mark) if mark else "")
+    mark = unpriced_mark(unpriced)
+    pad = " " * max(0, width - len(text))
+    tail = " " * max(0, (mark_w or 0) - len(mark))
+    return pad + c(color, text) + (c(RED, mark) if mark else "") + tail
+
+def fmt_rate(rate, unpriced=0):
+    """Burn rate in $/h; "≥" marks a rate that leaves unpriced turns out."""
+    return ("≥" if unpriced else "") + f"${rate:,.2f}/h"
 
 def display_project(s):
     return ("↳ " + s["project"]) if s.get("parent_id") else s["project"]
 
-def session_cost(s, width=COST_W):
-    return fmt_cost(s["cost"], s.get("unpriced_tokens", 0), width)
+def session_cost(s, width=COST_W, mark_w=None):
+    return fmt_cost(s["cost"], s.get("unpriced_tokens", 0), width, mark_w)
 
 def fmt_tokens(n):
     if n >= 1_000_000_000:
@@ -759,7 +776,7 @@ def model_badge(m, width=None):
             return c(_model_color(m), family)
     return c(GRAY, m[:10])
 
-def _render_top_run(s, show_tasks):
+def _render_top_run(s, show_tasks, mark_w=None):
     day = s["last_ts"].strftime("%m-%d")
     proj = c(WHITE, display_project(s)[:24].ljust(25))
     if show_tasks:
@@ -769,7 +786,7 @@ def _render_top_run(s, show_tasks):
         detail = f"[{b}]" if b else ""
     detail_str = c(GRAY, (detail[:46] + "…" if len(detail) > 47 else detail.ljust(47)))
     turns = c(GRAY, f"{s['messages']}t".rjust(5))
-    print(f"  {c(GRAY, day)}  {proj}  {detail_str}  {session_cost(s)}  {turns}  {model_badge(s['model'])}")
+    print(f"  {c(GRAY, day)}  {proj}  {detail_str}  {session_cost(s, mark_w=mark_w)}  {turns}  {model_badge(s['model'])}")
 
 
 def burn_rate(sessions, now, minutes=60):
@@ -833,8 +850,11 @@ def render_cache_section(sessions, now, days):
           f"   ·   writes {c(GRAY, split)}")
     pct = (st["savings"] / st["uncached_cost"] * 100) if st["uncached_cost"] else 0.0
     saved = f"${st['savings']:,.2f}"
+    # Both figures leave the same unpriced turns out, so "saved" compares like
+    # with like but covers priced turns only; say so instead of marking it.
+    scope = c(GRAY, " on priced turns") if b["unpriced"] else ""
     print(f"  actual {fmt_cost(st['cost'], b['unpriced'], 0)}   without caching ≈ "
-          f"{fmt_cost(st['uncached_cost'], b['unpriced'], 0)}   saved {c(GREEN, saved)} ({pct:.0f}%)")
+          f"{fmt_cost(st['uncached_cost'], b['unpriced'], 0)}   saved {c(GREEN, saved)} ({pct:.0f}%){scope}")
 
 NO_TASK = "(no task id)"
 
@@ -856,11 +876,12 @@ def tasks_in_window(sessions, now, days):
 def render_task_table(by_task):
     rows = sorted(by_task.items(), key=lambda kv: (kv[0] == NO_TASK, -kv[1][0]["cost"]))
     max_cost = max((b["cost"] for b, _ in by_task.values()), default=1) or 1
+    mw = mark_width(b["unpriced"] for b, _ in by_task.values())
     print(c(GRAY, f"  {'task':24}  {'sess':>4}  {'msgs':>6}  {'cost':>{COST_W}}"))
     for tid, (b, n) in rows:
         label = c(GRAY if tid == NO_TASK else WHITE, tid[:24].ljust(24))
         print(f"  {label}  {c(GRAY, str(n).rjust(4))}  {c(GRAY, str(b['messages']).rjust(6))}"
-              f"  {fmt_cost(b['cost'], b['unpriced'])}  {c(CYAN, bar(b['cost'], max_cost, 14))}")
+              f"  {fmt_cost(b['cost'], b['unpriced'], mark_w=mw)}  {c(CYAN, bar(b['cost'], max_cost, 14))}")
 
 def models_in_window(sessions, now, days):
     """Aggregate per-model buckets over turns in the last `days` UTC days."""
@@ -916,6 +937,7 @@ def render(sessions, args):
     )
     if active:
         header("ACTIVE  (last 10 min)")
+        mw = mark_width(s["unpriced_tokens"] for s in active[:MAX_ACTIVE])
         for s in active[:MAX_ACTIVE]:
             b = display_branch(s)
             branch = f" [{b}]" if b else ""
@@ -923,8 +945,9 @@ def render(sessions, args):
             proj_str = c(WHITE, display_project(s)[:35].ljust(36))
             branch_str = c(GRAY, branch[:20].ljust(21))
             rate = burn_rate([s], now)
-            rate_str = c(ORANGE if rate >= 20 else GRAY, f"${rate:,.2f}/h".rjust(10))
-            print(f"  {proj_str}{branch_str}  {session_cost(s)}  {rate_str}  {c(GRAY, age.rjust(7))}  {model_badge(s['model'])}")
+            rate_str = c(ORANGE if rate >= 20 else GRAY,
+                         fmt_rate(rate, burn_rate_unpriced([s], now)).rjust(11))
+            print(f"  {proj_str}{branch_str}  {session_cost(s, mark_w=mw)}  {rate_str}  {c(GRAY, age.rjust(7))}  {model_badge(s['model'])}")
         hidden = len(active) - MAX_ACTIVE
         if hidden > 0:
             print(c(GRAY, f"  + {hidden} more active"))
@@ -946,14 +969,16 @@ def render(sessions, args):
         total_unpriced = sum(v["unpriced"] for v in by_proj.values())
 
         header(f"TODAY  {today_str}")
+        rest = sorted_projs[MAX_TODAY:]
+        rest_cost = sum(v["cost"] for _, v in rest)
+        rest_unpriced = sum(v["unpriced"] for _, v in rest)
+        mw = mark_width([v["unpriced"] for _, v in sorted_projs[:MAX_TODAY]] + [rest_unpriced])
         for proj, v in sorted_projs[:MAX_TODAY]:
             b = c(ORANGE, bar(v["cost"], max_cost, 18))
-            total_toks = v["input"] + v["cache_create"] + v["cache_read"] + v["output"]
-            print(f"  {c(WHITE, proj[:35].ljust(36))}  {fmt_cost(v['cost'], v['unpriced'])}  {b}  {c(GRAY, fmt_tokens(total_toks))}")
-        hidden_p = len(sorted_projs) - MAX_TODAY
-        if hidden_p > 0:
-            rest_cost = sum(v["cost"] for _, v in sorted_projs[MAX_TODAY:])
-            print(f"  {c(GRAY, f'+ {hidden_p} more  ')}  {fmt_cost(rest_cost)}")
+            print(f"  {c(WHITE, proj[:35].ljust(36))}  {fmt_cost(v['cost'], v['unpriced'], mark_w=mw)}"
+                  f"  {b}  {c(GRAY, fmt_tokens(bucket_tokens(v)))}")
+        if rest:
+            print(f"  {c(GRAY, f'+ {len(rest)} more'.ljust(36))}  {fmt_cost(rest_cost, rest_unpriced, mark_w=mw)}")
 
         print()
         total_ctx = total_in + total_cc + total_cr
@@ -963,12 +988,15 @@ def render(sessions, args):
               f"   {c(GREEN, fmt_tokens(total_cr))} cached ({pct_cached:.0f}%)"
               f"   {c(GRAY, fmt_tokens(total_out))} output")
         if total_unpriced:
-            models = sorted({m for s in today_sessions for m in s["unpriced_models"]})
-            print(c(RED, f"  ⚠ {fmt_tokens(total_unpriced)} tokens unpriced ({', '.join(models)}) — "
-                         f"total is a lower bound; run ./update-pricing"))
+            models = sorted({m for s in today_sessions for (d, m), b in s["day_models"].items()
+                             if d == today_str and b["unpriced"]})
+            share = total_unpriced / (total_ctx + total_out) * 100 if (total_ctx + total_out) else 100.0
+            print(c(RED, f"  ⚠ {fmt_tokens(total_unpriced)} of today's tokens ({share:.1f}%) have no price "
+                         f"({', '.join(models)}) — dollar totals are lower bounds; run ./update-pricing"))
         rate = burn_rate(sessions, now)
+        rate_unpriced = burn_rate_unpriced(sessions, now)
         projected = projected_end_of_day(total_cost, rate, now)
-        print(f"  {c(BOLD, 'BURN RATE:')}   {c(ORANGE if rate >= 20 else WHITE, f'${rate:,.2f}/h')} "
+        print(f"  {c(BOLD, 'BURN RATE:')}   {c(ORANGE if rate >= 20 else WHITE, fmt_rate(rate, rate_unpriced))} "
               f"{c(GRAY, '(last 60 min)')}   projected end of day: {fmt_cost(projected, total_unpriced, 0)}")
 
     # ── Per-model table (same window as LAST N DAYS) ──────────────────────────
@@ -992,8 +1020,9 @@ def render(sessions, args):
     if week_sessions:
         top_week = sorted(week_sessions, key=lambda s: -s["cost"])[:TOP_RUNS]
         header("TOP RUNS — LAST 7 DAYS")
+        mw = mark_width(s["unpriced_tokens"] for s in top_week)
         for s in top_week:
-            _render_top_run(s, args.tasks)
+            _render_top_run(s, args.tasks, mw)
 
     # ── Top runs — all scanned ─────────────────────────────────────────────────
     if sessions:
@@ -1005,8 +1034,9 @@ def render(sessions, args):
         else:
             window_label = "ALL SCANNED (30d)"
         header(f"TOP RUNS — {window_label}")
+        mw = mark_width(s["unpriced_tokens"] for s in top_all)
         for s in top_all:
-            _render_top_run(s, args.tasks)
+            _render_top_run(s, args.tasks, mw)
 
     # ── Daily breakdown (last N days) ─────────────────────────────────────────
     days = args.days
@@ -1018,12 +1048,13 @@ def render(sessions, args):
 
     recent_days = sorted(by_day.keys(), reverse=True)[:days]
     max_day_cost = max((by_day[d]["cost"] for d in recent_days), default=1)
+    mw = mark_width(by_day[d]["unpriced"] for d in recent_days)
     for day in recent_days:
         v = by_day[day]
         b = c(BLUE, bar(v["cost"], max_day_cost, 20))
         suffix = "  ← today" if day == today_str else ""
         padding = " " * (21 - len(day) - len(suffix))
-        print(f"  {c(WHITE, day)}{c(CYAN, suffix)}{padding}  {fmt_cost(v['cost'], v['unpriced'])}  {b}")
+        print(f"  {c(WHITE, day)}{c(CYAN, suffix)}{padding}  {fmt_cost(v['cost'], v['unpriced'], mark_w=mw)}  {b}")
 
     # ── Per-session detail ─────────────────────────────────────────────────────
     if args.sessions:
@@ -1034,6 +1065,7 @@ def render(sessions, args):
         if len(ranked) > limit:
             label += f"  — showing {limit} of {len(ranked)}"
         header(label)
+        mw = mark_width(s["unpriced_tokens"] for s in top)
         for s in top:
             day = s["last_ts"].strftime("%m-%d")
             b = display_branch(s)
@@ -1044,7 +1076,7 @@ def render(sessions, args):
             hit = cache_stats(session_bucket(s))["hit_rate"] * 100
             print(f"  {c(GRAY, day)}  {c(WHITE, display_project(s)[:28].ljust(29))}"
                   f"  {c(GRAY, branch[:20].ljust(21))}"
-                  f"  {session_cost(s)}  {c(GRAY, turns.ljust(10))}  {c(GRAY, f'{hit:3.0f}% cached')}"
+                  f"  {session_cost(s, mark_w=mw)}  {c(GRAY, turns.ljust(10))}  {c(GRAY, f'{hit:3.0f}% cached')}"
                   f"  {model_badge(s['model'])}")
 
     # ── Footer ────────────────────────────────────────────────────────────────
@@ -1149,6 +1181,10 @@ def build_report(sessions, args, now=None, since=None):
     budget = getattr(args, "budget", None)
     return {
         "generated_at": _iso(now),
+        "pricing": {"updated": PRICING_META.get("_updated"),
+                    "sources": PRICING_META.get("_sources")},
+        # Non-empty means every cost below is a lower bound: see unpriced_tokens.
+        "unpriced_models": sorted({m for s in sessions for m in s["unpriced_models"]}),
         "window": {"since": _iso(since), "days": args.days, "all_time": bool(args.all_time)},
         "today": {
             "date": today_str,

@@ -281,5 +281,68 @@ class PromptPrivacy(unittest.TestCase):
         self.assertIsNone(cb.redact(None))
 
 
+class UnpricedDisplay(unittest.TestCase):
+    """A total that leaves tokens out must say how many; a complete one must
+    carry no marker at all."""
+
+    def _render(self, with_unknown, **over):
+        cb._warned_models.clear()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = make_projects(tmp, NOW)
+            if with_unknown:
+                recs = assistant_lines(NOW - timedelta(minutes=5), "claude-unknown-9", USAGE, "mu", "ru",
+                                       cwd="/home/dev/git/demo", session="unk")
+                touch(write_jsonl(root / "-home-dev-git-demo" / "unk.jsonl", recs), NOW)
+            with contextlib.redirect_stderr(io.StringIO()):
+                sessions = cb.parse_sessions(root)
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cb.render(sessions, default_args(**over))
+            return out.getvalue(), sessions
+
+    def test_fully_priced_dashboard_has_no_marker(self):
+        text, _ = self._render(False, sessions=True, by_task=True)
+        self.assertNotIn("unpriced", text)
+        self.assertNotIn("+?", text)
+        self.assertNotIn("≥", text)
+        self.assertNotIn("on priced turns", text)
+
+    def test_partial_totals_show_the_unpriced_token_count(self):
+        text, sessions = self._render(True, sessions=True, by_task=True)
+        self.assertNotIn("+?", text)
+        total = next(l for l in text.splitlines() if "TOTAL TODAY" in l)
+        self.assertRegex(total, r"\$\d+\.\d+ \+ 3K unpriced")
+        warn = next(l for l in text.splitlines() if "have no price" in l)
+        self.assertIn("claude-unknown-9", warn)
+        self.assertRegex(warn, r"3K of today's tokens \(\d+\.\d%\)")
+        burn = next(l for l in text.splitlines() if "BURN RATE" in l)
+        self.assertIn("≥$", burn)                     # the rate leaves the unpriced turn out
+        self.assertIn("+ 3K unpriced", burn)          # and so does the projection
+        footer = next(l for l in text.splitlines() if "sessions scanned" in l)
+        self.assertIn("+ 3K unpriced", footer)
+        # the all-unpriced session shows no dollar figure that could pass for a cost
+        self.assertRegex(text, r"— \+ 3K unpriced")
+
+    def test_cache_line_marks_both_figures_and_scopes_savings(self):
+        text, _ = self._render(True)
+        line = next(l for l in text.splitlines() if "without caching" in l)
+        self.assertEqual(line.count("+ 3K unpriced"), 2)
+        self.assertIn("on priced turns", line)
+
+    def test_unpriced_rows_keep_columns_aligned(self):
+        text, _ = self._render(True)
+        start = text.index("LAST 7 DAYS\n")
+        rows = [l for l in text[start:].splitlines() if l.startswith("  2026-")]
+        bar_cols = {l.index("█") if "█" in l else l.index("░") for l in rows}
+        self.assertEqual(len(bar_cols), 1, rows)
+
+    def test_json_lists_unpriced_models_and_pricing_source(self):
+        _, sessions = self._render(True)
+        report = cb.build_report(sessions, default_args(), now=NOW)
+        self.assertEqual(report["unpriced_models"], ["claude-unknown-9"])
+        self.assertEqual(report["today"]["unpriced_tokens"], 3150)
+        self.assertIn("anthropic", report["pricing"]["sources"])
+
+
 if __name__ == "__main__":
     unittest.main()

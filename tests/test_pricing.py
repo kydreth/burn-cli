@@ -73,9 +73,18 @@ class UnpricedModels(unittest.TestCase):
         self.assertEqual(s["unpriced_tokens"], 0)
         self.assertEqual(s["model"], "claude-sonnet-4-6")
 
-    def test_cost_marker_in_display(self):
-        self.assertTrue(cb.fmt_cost(1.5, unpriced=10).endswith(cb.UNPRICED_MARK))
-        self.assertFalse(cb.fmt_cost(1.5).endswith(cb.UNPRICED_MARK))
+    def test_cost_marker_names_the_unpriced_tokens(self):
+        self.assertEqual(cb.fmt_cost(240.23, unpriced=576_000, width=0), "$240.23 + 576K unpriced")
+        self.assertEqual(cb.fmt_cost(1.5, width=0), "$1.50")
+        self.assertNotIn("unpriced", cb.fmt_cost(1.5, unpriced=0, mark_w=14))
+        # nothing priced at all: no dollar figure that could pass for a total
+        self.assertEqual(cb.fmt_cost(0.0, unpriced=47_100_000, width=0), "— + 47.1M unpriced")
+
+    def test_marker_column_keeps_rows_aligned(self):
+        mw = cb.mark_width([0, 576_000, 47_100_000])
+        rows = [cb.fmt_cost(d, u, mark_w=mw) for d, u in ((12.0, 0), (3.5, 576_000), (0.0, 47_100_000))]
+        self.assertEqual(len({len(r) for r in rows}), 1, rows)
+        self.assertEqual(cb.mark_width([0, 0]), 0)
 
 
 class OneHourCacheWrites(unittest.TestCase):
