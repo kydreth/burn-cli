@@ -31,50 +31,58 @@ def _now():
     """Current UTC time. The one clock read in the tool, so tests can pin it."""
     return datetime.now(tz=timezone.utc)
 
-def _load_pricing():
+def _load_pricing_file():
+    """Return (models, meta): rate entries and the "_"-prefixed metadata keys."""
     if not _PRICING_FILE.exists():
         print(
             f"warning: {_PRICING_FILE} not found — every model will be reported as unpriced.\n"
             f"  Run ./update-pricing to fetch current rates.",
             file=sys.stderr,
         )
-        return {}
+        return {}, {}
     try:
         raw = json.loads(_PRICING_FILE.read_text())
-        return {k: v for k, v in raw.items() if not k.startswith("_")}
     except (json.JSONDecodeError, OSError) as e:
         print(f"warning: could not load {_PRICING_FILE}: {e}", file=sys.stderr)
-        return {}
+        return {}, {}
+    models = {k: v for k, v in raw.items() if not k.startswith("_")}
+    meta = {k: v for k, v in raw.items() if k.startswith("_")}
+    return models, meta
 
-PRICING = _load_pricing()
+PRICING, PRICING_META = _load_pricing_file()
 
-def _lookup_pricing(model):
+def lookup_in(table, model):
     """Exact match → strip 8-digit date suffix → None (unpriced).
 
     There is deliberately no fallback rate: a wrong dollar figure is worse
     than an explicit "unpriced" bucket.
     """
-    if model in PRICING:
-        return PRICING[model]
+    if model in table:
+        return table[model]
     # Strip trailing date: claude-haiku-4-5-20251001 → claude-haiku-4-5
     base = re.sub(r"-\d{8}$", "", model)
-    if base in PRICING:
-        return PRICING[base]
+    if base in table:
+        return table[base]
     return None
 
+def _lookup_pricing(model):
+    return lookup_in(PRICING, model)
 
-_warned_models = set()
 
-def _warn_unpriced(model):
-    """Warn once per process for each model missing from pricing.json."""
-    if model in _warned_models:
+_warned = set()
+_warned_models = _warned  # kept for tests and callers that clear it
+
+def _warn_unpriced(model, reason=None):
+    """Warn once per process for each (model, reason) that leaves tokens unpriced."""
+    key = (model, reason)
+    if key in _warned:
         return
-    _warned_models.add(model)
-    print(
-        f"warning: no pricing for model {model!r} — its tokens are counted but shown as unpriced.\n"
-        f"  Run ./update-pricing or add an entry to {_PRICING_FILE.name}.",
-        file=sys.stderr,
-    )
+    _warned.add(key)
+    if reason is None:
+        msg = f"warning: no pricing for model {model!r} — its tokens are counted but shown as unpriced."
+    else:
+        msg = f"warning: {model!r} turns are unpriced: {reason}."
+    print(f"{msg}\n  Run ./update-pricing or add an entry to {_PRICING_FILE.name}.", file=sys.stderr)
 
 
 _CTRL_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]|\x1b[^[]|[\x00-\x1f\x7f]")
@@ -143,28 +151,81 @@ def cache_write_split(usage):
     one_hour = min(one_hour, total)
     return total - one_hour, one_hour
 
-def cache_write_1h_rate(p):
-    """1-hour cache writes cost 2x the 5-minute rate unless the entry says otherwise."""
-    rate = p.get("cache_write_1h")
-    if rate is None:
-        rate = (p.get("cache_write") or 0) * 2
-    return rate
+RATE_FIELDS = ("input", "output", "cache_write", "cache_write_1h", "cache_read")
+
+def prompt_tokens(usage):
+    """Prompt length as billing counts it: fresh input plus cache reads and writes."""
+    return (usage.get("input_tokens", 0) + usage.get("cache_read_input_tokens", 0)
+            + usage.get("cache_creation_input_tokens", 0))
+
+def resolve_rates(model, usage):
+    """Rates ($/MTok) and multiplier that apply to one message.
+
+    Returns (rates, multiplier, None) or (None, None, reason) when the message
+    cannot be priced. Handles the long-prompt tier (Claude Haiku 5.5 above
+    100K prompt tokens), fast mode and US-only inference. Never borrows
+    another model's rate.
+    """
+    p = _lookup_pricing(model)
+    if p is None:
+        return None, None, None
+    rates = {f: p.get(f) for f in RATE_FIELDS}
+    tier = p.get("long_prompt")
+    if tier and prompt_tokens(usage) > tier["above_tokens"]:
+        rates = {f: tier.get(f) for f in RATE_FIELDS}
+    mult = 1.0
+    if usage.get("speed") == "fast":
+        fm = p.get("fast_multiplier")
+        if fm is None:
+            return None, None, "fast mode used but pricing.json has no fast_multiplier for it"
+        mult *= fm
+    if usage.get("inference_geo") == "us":
+        gm = (PRICING_META.get("_modifiers") or {}).get("inference_geo_us")
+        if gm is None:
+            return None, None, "US-only inference used but pricing.json has no _modifiers.inference_geo_us"
+        mult *= gm
+    return rates, mult, None
+
+def price_message(model, usage):
+    """(cost, uncached_cost) of one message in USD, or (None, None) if unpriced.
+
+    uncached_cost is what the same message would have cost with no prompt
+    cache: every context token billed as fresh input.
+    """
+    if model in _ZERO_COST_MODELS:
+        return 0.0, 0.0
+    rates, mult, reason = resolve_rates(model, usage)
+    if rates is None:
+        _warn_unpriced(model, reason)
+        return None, None
+    write_5m, write_1h = cache_write_split(usage)
+    tokens = {
+        "input": usage.get("input_tokens", 0) or 0,
+        "output": usage.get("output_tokens", 0) or 0,
+        "cache_write": write_5m,
+        "cache_write_1h": write_1h,
+        "cache_read": usage.get("cache_read_input_tokens", 0) or 0,
+    }
+    cost = 0.0
+    for field, n in tokens.items():
+        if not n:
+            continue
+        rate = rates.get(field)
+        if rate is None:
+            # A missing rate is never guessed (no 0, no multiple of another field).
+            _warn_unpriced(model, f"pricing.json entry has no {field!r} rate")
+            return None, None
+        cost += n / 1_000_000 * rate
+    if rates.get("input") is None or rates.get("output") is None:
+        _warn_unpriced(model, "pricing.json entry lacks input/output rates")
+        return None, None
+    ctx = tokens["input"] + tokens["cache_write"] + tokens["cache_write_1h"] + tokens["cache_read"]
+    uncached = ctx / 1_000_000 * rates["input"] + tokens["output"] / 1_000_000 * rates["output"]
+    return cost * mult, uncached * mult
 
 def calc_cost(model, usage):
     """Return the USD cost of one message, or None if the model is unpriced."""
-    if model in _ZERO_COST_MODELS:
-        return 0.0
-    p = _lookup_pricing(model)
-    if p is None:
-        _warn_unpriced(model)
-        return None
-    write_5m, write_1h = cache_write_split(usage)
-    cost  = usage.get("input_tokens", 0)            / 1_000_000 * p["input"]
-    cost += usage.get("output_tokens", 0)           / 1_000_000 * p["output"]
-    cost += write_5m                                / 1_000_000 * (p.get("cache_write") or 0)
-    cost += write_1h                                / 1_000_000 * cache_write_1h_rate(p)
-    cost += usage.get("cache_read_input_tokens", 0) / 1_000_000 * (p.get("cache_read") or 0)
-    return cost
+    return price_message(model, usage)[0]
 
 def usage_total(usage):
     return (usage.get("input_tokens", 0) + usage.get("output_tokens", 0)
@@ -172,16 +233,8 @@ def usage_total(usage):
             + usage.get("cache_read_input_tokens", 0))
 
 def calc_uncached_cost(model, usage):
-    """What the message would have cost with no prompt cache: every context
-    token billed as fresh input. None if the model is unpriced."""
-    if model in _ZERO_COST_MODELS:
-        return 0.0
-    p = _lookup_pricing(model)
-    if p is None:
-        return None
-    ctx = (usage.get("input_tokens", 0) + usage.get("cache_creation_input_tokens", 0)
-           + usage.get("cache_read_input_tokens", 0))
-    return ctx / 1_000_000 * p["input"] + usage.get("output_tokens", 0) / 1_000_000 * p["output"]
+    """What the message would have cost with no prompt cache. None if unpriced."""
+    return price_message(model, usage)[1]
 
 BUCKET_KEYS = ("input", "output", "cache_create", "cache_create_1h", "cache_read",
                "cost", "uncached_cost", "unpriced", "messages")
