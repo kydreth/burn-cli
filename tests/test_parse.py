@@ -94,6 +94,94 @@ class DedupeFallbacks(unittest.TestCase):
 
 
 
+class StreamedUsage(unittest.TestCase):
+    """While a reply streams, Claude Code writes a line per content block; an
+    early line can carry a partial output_tokens count. The final (largest)
+    figures must win, not the first line's."""
+
+    def test_later_block_with_final_output_count_wins(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from tests.helpers import assistant_lines, write_jsonl
+        ts = datetime(2026, 1, 10, tzinfo=timezone.utc)
+        lines = assistant_lines(ts, "claude-sonnet-4-6",
+                                {"input_tokens": 3, "output_tokens": 8,
+                                 "cache_read_input_tokens": 1000}, "m", "r", blocks=3)
+        lines[1]["message"]["usage"]["output_tokens"] = 120
+        lines[2]["message"]["usage"]["output_tokens"] = 450
+        with tempfile.TemporaryDirectory() as tmp:
+            s = cb._parse_jsonl(write_jsonl(Path(tmp) / "s.jsonl", lines), "-x", None)
+        self.assertEqual(s["messages"], 1)
+        self.assertEqual(s["output_tokens"], 450)
+        self.assertEqual(s["input_tokens"], 3)
+        self.assertEqual(s["cache_read_tokens"], 1000)
+
+    def test_merge_usage_is_field_wise_max(self):
+        a = {"input_tokens": 5, "output_tokens": 10, "cache_creation_input_tokens": 100,
+             "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100}}
+        b = {"input_tokens": 0, "output_tokens": 30, "cache_creation_input_tokens": 0, "cache_creation": {}}
+        m = cb.merge_usage(a, b)
+        self.assertEqual((m["input_tokens"], m["output_tokens"], m["cache_creation_input_tokens"]), (5, 30, 100))
+        self.assertEqual(m["cache_creation"]["ephemeral_1h_input_tokens"], 100)
+
+
+class CrossFileDedupe(unittest.TestCase):
+    """Resuming or forking a session copies its history (same uuid, timestamp,
+    message.id and requestId) into a new file, possibly under another project
+    directory. Each API message must be counted once overall."""
+
+    def _write(self, root, slug, sid, lines, mtime):
+        from tests.helpers import touch, write_jsonl
+        path = write_jsonl(root / slug / f"{sid}.jsonl", lines)
+        touch(path, mtime)
+        return path
+
+    def test_copied_history_is_counted_once_in_the_original(self):
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from tests.helpers import assistant_lines
+        t0 = datetime(2026, 1, 10, 9, tzinfo=timezone.utc)
+        u = {"input_tokens": 10, "output_tokens": 100}
+        original = assistant_lines(t0, "claude-sonnet-4-6", u, "m1", "r1", blocks=2)
+        original += assistant_lines(t0 + timedelta(minutes=1), "claude-sonnet-4-6", u, "m2", "r2")
+        resumed = [dict(l) for l in original]  # verbatim copy of the history
+        resumed += assistant_lines(t0 + timedelta(hours=1), "claude-sonnet-4-6", u, "m3", "r3")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(root, "-home-dev-git-demo", "orig", original, t0 + timedelta(minutes=2))
+            self._write(root, "-home-dev-git-demo--claude-worktrees-x", "resumed", resumed,
+                        t0 + timedelta(hours=1))
+            sessions = {s["id"]: s for s in cb.parse_sessions(root)}
+        self.assertEqual(sessions["orig"]["messages"], 2)
+        self.assertEqual(sessions["resumed"]["messages"], 1)
+        self.assertEqual(sum(s["output_tokens"] for s in sessions.values()), 300)
+
+    def test_file_holding_only_copies_is_dropped(self):
+        import tempfile
+        from datetime import datetime, timedelta, timezone
+        from tests.helpers import assistant_lines
+        t0 = datetime(2026, 1, 10, 9, tzinfo=timezone.utc)
+        lines = assistant_lines(t0, "claude-sonnet-4-6", {"input_tokens": 1, "output_tokens": 1}, "m1", "r1")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(root, "-a", "first", lines, t0)
+            self._write(root, "-b", "copy", lines, t0 + timedelta(hours=2))
+            sessions = cb.parse_sessions(root)
+        self.assertEqual([s["id"] for s in sessions], ["first"])
+
+    def test_distinct_messages_in_two_files_are_both_counted(self):
+        import tempfile
+        from datetime import datetime, timezone
+        from tests.helpers import assistant_lines
+        t0 = datetime(2026, 1, 10, 9, tzinfo=timezone.utc)
+        u = {"input_tokens": 1, "output_tokens": 1}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._write(root, "-a", "one", assistant_lines(t0, "claude-sonnet-4-6", u, "m1", "r1"), t0)
+            self._write(root, "-a", "two", assistant_lines(t0, "claude-sonnet-4-6", u, "m2", "r2"), t0)
+            self.assertEqual(sum(s["messages"] for s in cb.parse_sessions(root)), 2)
+
+
 class PerDayPerModel(unittest.TestCase):
     def test_turns_are_attributed_to_their_own_day_and_model(self):
         import tempfile

@@ -378,6 +378,10 @@ def parse_sessions(projects_dir, since=None, cache=None, split_subagents=False):
     split_subagents=True they are returned as their own entries (id
     "<parent>/<agent>", parent_id set, project inherited from the parent).
 
+    An API message that appears in more than one file (Claude Code copies the
+    history into the new file when a session is resumed or forked) is counted
+    once, in the earliest session that holds it.
+
     cache: optional dict mapping (path_str, mtime_float) -> session dict.
     Pass the same dict across calls in watch mode to avoid re-parsing unchanged files.
     """
@@ -389,33 +393,71 @@ def parse_sessions(projects_dir, since=None, cache=None, split_subagents=False):
             cache[key] = _parse_jsonl(path, slug, since)
         return cache[key]
 
-    sessions = []
+    loaded = []  # (session, agent_path or None)
     for proj_dir in sorted(projects_dir.iterdir()):
         if not proj_dir.is_dir():
             continue
-        by_id = {}
         for jsonl_path in sorted(proj_dir.glob("*.jsonl")):
             session = load(jsonl_path, proj_dir.name)
             if session:
-                # copy so subagent merges never mutate the cached object
-                session = dict(session, subagents=0, subagent_cost=0.0)
-                by_id[session["id"]] = session
-                sessions.append(session)
+                loaded.append((session, None))
         for agent_path in sorted(proj_dir.glob("*/subagents/*.jsonl")):
             child = load(agent_path, proj_dir.name)
-            if not child:
-                continue
-            parent_id = agent_path.parent.parent.name
-            parent = by_id.get(parent_id)
-            if split_subagents or parent is None:
-                child = dict(child, id=f"{parent_id}/{agent_path.stem}", parent_id=parent_id,
-                             sidechain=True, subagents=0, subagent_cost=0.0)
-                if parent is not None:
-                    child["project"] = parent["project"]
-                sessions.append(child)
-            else:
-                merge_subagent(parent, child)
+            if child:
+                loaded.append((child, agent_path))
+
+    deduped = dedupe_across_files([sess for sess, _ in loaded])
+
+    sessions = []
+    by_id = {}
+    for (_, agent_path), session in zip(loaded, deduped):
+        if session is None or agent_path is not None:
+            continue
+        # copy so subagent merges never mutate the cached object
+        session = dict(session, subagents=0, subagent_cost=0.0)
+        by_id[(session["project_slug"], session["id"])] = session
+        sessions.append(session)
+    for (_, agent_path), child in zip(loaded, deduped):
+        if child is None or agent_path is None:
+            continue
+        parent_id = agent_path.parent.parent.name
+        parent = by_id.get((child["project_slug"], parent_id))
+        if split_subagents or parent is None:
+            child = dict(child, id=f"{parent_id}/{agent_path.stem}", parent_id=parent_id,
+                         sidechain=True, subagents=0, subagent_cost=0.0)
+            if parent is not None:
+                child["project"] = parent["project"]
+            sessions.append(child)
+        else:
+            merge_subagent(parent, child)
     return sessions
+
+def dedupe_across_files(sessions):
+    """Count each API message once across all files.
+
+    Returns a list parallel to `sessions`: the session unchanged, a rebuilt
+    copy without the messages an earlier session already holds, or None if
+    nothing of its own is left. The earliest session owns a shared message:
+    by first timestamp, then by file mtime (a copy made on resume starts with
+    the same line and timestamp, but the original stopped growing first),
+    then by path so the result never depends on directory order.
+    """
+    order = sorted(range(len(sessions)),
+                   key=lambda i: (sessions[i]["start_ts"] or sessions[i]["mtime"],
+                                  sessions[i]["mtime"], sessions[i]["path"]))
+    owned = set()
+    out = [None] * len(sessions)
+    for i in order:
+        s = sessions[i]
+        keys = s["msg_keys"]
+        dup = keys & owned
+        if not dup:
+            out[i] = s
+        elif len(dup) < len(keys):
+            kept = [m for m in s["msgs"] if m["key"] not in dup]
+            out[i] = _finalize(s, kept)
+        owned |= keys
+    return out
 
 def _recompute_totals(s):
     """Refresh session totals, days and models from s["day_models"]."""
@@ -454,6 +496,29 @@ def merge_subagent(parent, child):
         parent["start_ts"] = child["start_ts"]
     return _recompute_totals(parent)
 
+_TOKEN_FIELDS = ("input_tokens", "output_tokens", "cache_creation_input_tokens",
+                 "cache_read_input_tokens")
+_CACHE_CREATION_FIELDS = ("ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens")
+
+def merge_usage(a, b):
+    """Combine two copies of one message's usage, field by field (max).
+
+    Claude Code writes a line per content block while the reply streams, so
+    an early line can carry a partial output_tokens count and a later line
+    the final one. Taking the max per field keeps the final figures.
+    """
+    out = dict(a)
+    out.update({k: v for k, v in b.items() if k not in _TOKEN_FIELDS and k != "cache_creation"})
+    for k in _TOKEN_FIELDS:
+        out[k] = max(a.get(k, 0) or 0, b.get(k, 0) or 0)
+    ca, cb_ = a.get("cache_creation") or {}, b.get("cache_creation") or {}
+    if ca or cb_:
+        cc = dict(ca)
+        for k in _CACHE_CREATION_FIELDS:
+            cc[k] = max(ca.get(k, 0) or 0, cb_.get(k, 0) or 0)
+        out["cache_creation"] = cc
+    return out
+
 def _parse_jsonl(path, proj_slug, since):
     session_id = path.stem
     mtime = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
@@ -463,24 +528,17 @@ def _parse_jsonl(path, proj_slug, since):
     if since and mtime < since:
         return None
 
-    total = new_bucket()
-    day_models = defaultdict(new_bucket)  # ("YYYY-MM-DD", model) -> bucket, per turn
-    turns = []                        # (epoch, cost) for recent turns, for burn rate
-    turns_cutoff = _now().timestamp() - RECENT_TURNS_SECONDS
-    unpriced_models = set()
     start_ts = last_ts = None
     sidechain = False
     git_branch = cwd = first_task = None
-    model_turns = defaultdict(int)  # model -> turn count, to find dominant model
-    msg_count = 0
     # Claude Code writes one JSONL line per content block (text, tool_use, ...)
     # of an assistant message and repeats message.id, requestId and usage on
     # every one of them. Count each API message exactly once.
-    seen_messages = set()
+    msgs = {}  # key -> {"key", "model", "usage", "ts"}
 
     try:
         with open(path, "r", errors="replace") as f:
-            for raw in f:
+            for lineno, raw in enumerate(f):
                 raw = raw.strip()
                 if not raw:
                     continue
@@ -500,6 +558,7 @@ def _parse_jsonl(path, proj_slug, since):
                 except json.JSONDecodeError:
                     continue
 
+                ts = None
                 ts_str = obj.get("timestamp")
                 if ts_str:
                     try:
@@ -542,54 +601,36 @@ def _parse_jsonl(path, proj_slug, since):
 
                 if obj.get("type") == "assistant":
                     msg = obj.get("message", {})
-                    turn_model = msg.get("model") or ""
                     usage = msg.get("usage", {})
-                    if usage:
-                        msg_id = msg.get("id")
-                        if msg_id is not None:
-                            key = (msg_id, obj.get("requestId"))
-                        else:
-                            # No API message id (older logs): count every line
-                            key = ("line", obj.get("uuid") or len(seen_messages))
-                        if key in seen_messages:
-                            continue
-                        seen_messages.add(key)
-                        msg_cost = calc_cost(turn_model, usage)
-                        uncached = calc_uncached_cost(turn_model, usage) if msg_cost is not None else None
-                        if msg_cost is None:
-                            unpriced_models.add(turn_model)
-                        bucket_add_usage(total, usage, msg_cost, uncached)
-                        day_ts = last_ts or mtime
-                        bucket_add_usage(day_models[(day_ts.strftime("%Y-%m-%d"), turn_model)],
-                                         usage, msg_cost, uncached)
-                        epoch = day_ts.timestamp()
-                        if epoch >= turns_cutoff:
-                            turns.append((epoch, msg_cost or 0.0))
-                        if turn_model not in _ZERO_COST_MODELS:
-                            model_turns[turn_model] += 1
-                        msg_count += 1
+                    if not usage:
+                        continue
+                    msg_id = msg.get("id")
+                    if msg_id is not None:
+                        key = (msg_id, obj.get("requestId"))
+                    else:
+                        # No API message id (older logs): nothing to dedupe on,
+                        # count every line (keyed by file and line, so unique).
+                        key = ("line", str(path), lineno)
+                    prev = msgs.get(key)
+                    if prev is not None:
+                        prev["usage"] = merge_usage(prev["usage"], usage)
+                        continue
+                    msgs[key] = {"key": key, "model": msg.get("model") or "",
+                                 "usage": usage, "ts": ts or last_ts}
     except (OSError, PermissionError):
         return None
 
-    if msg_count == 0:
+    if not msgs:
         return None  # no assistant turns — skip
 
     effective_ts = last_ts or mtime
     if since and effective_ts < since:
         return None
 
-    # Dominant model = whichever had the most turns (most representative for display)
-    dominant_model = max(model_turns, key=model_turns.__getitem__) if model_turns else "unknown"
-
-    days, models = defaultdict(new_bucket), defaultdict(new_bucket)
-    for (day, model), b in day_models.items():
-        bucket_merge(days[day], b)
-        bucket_merge(models[model], b)
-
-    proj = project_name(cwd, proj_slug)
-    return {
+    meta = {
         "id":                   session_id,
-        "project":              proj,
+        "path":                 str(path),
+        "project":              project_name(cwd, proj_slug),
         "project_slug":         proj_slug,
         "git_branch":           git_branch,
         "task_id":              task_id_from_branch(git_branch),
@@ -598,23 +639,35 @@ def _parse_jsonl(path, proj_slug, since):
         "start_ts":             start_ts,
         "last_ts":              last_ts or mtime,
         "mtime":                mtime,
-        "model":                dominant_model,
         "sidechain":            sidechain,
-        "messages":             msg_count,
-        "input_tokens":         total["input"],
-        "output_tokens":        total["output"],
-        "cache_creation_tokens": total["cache_create"],
-        "cache_creation_1h_tokens": total["cache_create_1h"],
-        "cache_read_tokens":    total["cache_read"],
-        "cost":                 total["cost"],
-        "uncached_cost":        total["uncached_cost"],
-        "unpriced_tokens":      total["unpriced"],
-        "unpriced_models":      sorted(unpriced_models),
-        "days":                 dict(days),
-        "models":               dict(models),
-        "day_models":           dict(day_models),
-        "turns":                turns,
     }
+    return _finalize(meta, list(msgs.values()))
+
+def _finalize(meta, msgs):
+    """Build a session dict from its metadata and its (deduplicated) messages."""
+    if not msgs:
+        return None
+    mtime = meta["mtime"]
+    day_models = defaultdict(new_bucket)  # ("YYYY-MM-DD", model) -> bucket, per turn
+    turns = []                        # (epoch, cost, unpriced tokens) for recent turns
+    turns_cutoff = _now().timestamp() - RECENT_TURNS_SECONDS
+    model_turns = defaultdict(int)  # model -> turn count, to find dominant model
+    for m in msgs:
+        model, usage = m["model"], m["usage"]
+        msg_cost, uncached = price_message(model, usage)
+        day_ts = m["ts"] or mtime
+        bucket_add_usage(day_models[(day_ts.strftime("%Y-%m-%d"), model)], usage, msg_cost, uncached)
+        epoch = day_ts.timestamp()
+        if epoch >= turns_cutoff:
+            turns.append((epoch, msg_cost or 0.0, usage_total(usage) if msg_cost is None else 0))
+        if model not in _ZERO_COST_MODELS:
+            model_turns[model] += 1
+
+    # Dominant model = whichever had the most turns (most representative for display)
+    dominant_model = max(model_turns, key=model_turns.__getitem__) if model_turns else "unknown"
+    s = dict(meta, model=dominant_model, msgs=msgs, msg_keys=frozenset(m["key"] for m in msgs),
+             day_models=dict(day_models), turns=turns)
+    return _recompute_totals(s)
 
 def restrict_sessions(sessions, since):
     """Drop turns before `since` (day granularity) so every figure describes the
@@ -722,8 +775,13 @@ def _render_top_run(s, show_tasks):
 def burn_rate(sessions, now, minutes=60):
     """USD spent in the last `minutes` across `sessions`, expressed per hour."""
     cutoff = now.timestamp() - minutes * 60
-    spent = sum(cost for s in sessions for epoch, cost in s["turns"] if epoch >= cutoff)
+    spent = sum(t[1] for s in sessions for t in s["turns"] if t[0] >= cutoff)
     return spent * 60.0 / minutes
+
+def burn_rate_unpriced(sessions, now, minutes=60):
+    """Unpriced tokens in the same window as burn_rate (0 = the rate is complete)."""
+    cutoff = now.timestamp() - minutes * 60
+    return sum(t[2] for s in sessions for t in s["turns"] if t[0] >= cutoff)
 
 def projected_end_of_day(today_total, rate_per_hour, now):
     """Today's spend so far plus the current burn rate for the rest of the UTC day."""
