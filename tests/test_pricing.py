@@ -126,6 +126,18 @@ class OneHourCacheWrites(unittest.TestCase):
               "cache_creation": {"ephemeral_1h_input_tokens": 1_000_000}}
         self.assertAlmostEqual(cb.calc_cost("claude-test-model", u1), 3.0)
 
+    def test_shipped_rates_bill_1h_writes_at_the_1h_price(self):
+        """Regression for the 2026-10-06 finding: 1h writes priced at the 5m rate."""
+        # 100K tokens: at (not over) Claude Haiku 5.5's long-prompt threshold
+        one_hour = {"cache_creation_input_tokens": 100_000,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 0, "ephemeral_1h_input_tokens": 100_000}}
+        five_min = {"cache_creation_input_tokens": 100_000,
+                    "cache_creation": {"ephemeral_5m_input_tokens": 100_000, "ephemeral_1h_input_tokens": 0}}
+        for model, rate_5m, rate_1h in (("claude-opus-5-5", 5.0, 8.0), ("claude-fable-5-2", 10.0, 16.0),
+                                        ("claude-sonnet-5-5", 2.5, 4.0), ("claude-haiku-5-5", 0.125, 0.2)):
+            self.assertAlmostEqual(cb.calc_cost(model, five_min), rate_5m / 10, msg=model)
+            self.assertAlmostEqual(cb.calc_cost(model, one_hour), rate_1h / 10, msg=model)
+
     def test_session_tracks_1h_tokens(self):
         usage = dict(USAGE)
         usage["cache_creation"] = {"ephemeral_5m_input_tokens": 250, "ephemeral_1h_input_tokens": 750}

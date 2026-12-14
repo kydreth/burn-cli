@@ -30,6 +30,20 @@ class ProjectName(unittest.TestCase):
         self.assertEqual(cb.project_name("/home/dev/git/my-workspace", "x"), "git/my-workspace")
         self.assertEqual(cb.project_name("/home/dev/git/wt", "x"), "git/wt")
 
+    def test_nested_repo_and_its_worktrees_are_one_project_apart_from_the_outer_repo(self):
+        """Decision (2026-12-14): a repository nested inside another one (its own
+        .git and origin, e.g. <workspace>/flutter) is its own project. Its
+        worktrees fold into it, and the outer repo's worktrees fold into the
+        outer repo; the two are not merged. Use project_map to merge them."""
+        outer = "/home/dev/git/ws"
+        self.assertEqual(cb.project_name(outer, "x"), "git/ws")
+        self.assertEqual(cb.project_name(outer + "/.claude/worktrees/quiet-hopper-0a1b2c", "x"), "git/ws")
+        self.assertEqual(cb.project_name(outer + "/.claude/worktrees/tidy-lovelace-3d4e5f/backend/graphql",
+                                         "x"), "git/ws")
+        self.assertEqual(cb.project_name(outer + "/flutter", "x"), "ws/flutter")
+        self.assertEqual(cb.project_name(outer + "/flutter/.claude/worktrees/calm-turing-6a7b8c", "x"),
+                         "ws/flutter")
+
     def test_slug_fallback(self):
         self.assertEqual(cb.project_name(None, "-home-dev-git-demo"), "demo")
 
