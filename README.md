@@ -151,11 +151,13 @@ What the figures mean, and where they stop:
   main branch: merge commits, and squash commits marked `(#12)` or `See merge
   request`. All authors count. burn never fetches, and the recap says how old
   the oldest local copy is. A fast-forward merge leaves no record, so those
-  commits are reported apart and the count reads `127+`. Per-change figures
-  use only repositories where at least half of what you put on main has a
-  merge record.
-- **Fix or revert titles** is the share of shipped changes whose title starts
-  with that word. It is not a count of defects.
+  commits are reported apart and the count reads `127+`.
+- **Per-change figures and fix or revert titles** use only repositories whose
+  changes can be counted in the period: at least half of what you put on main
+  has a merge record, and the local history reaches back to the start of the
+  period (a shallow clone may not). The page says how many repositories that
+  is and how many it leaves out. The title share counts changes whose title
+  starts with "fix" or "revert". It is not a count of defects.
 - **Waiting on you** runs from a chat finishing its turn to the next message
   you typed in it. Messages from other sessions, hooks and scheduled tasks
   don't count. A wait that crosses midnight is listed as overnight. Older
@@ -166,7 +168,12 @@ What the figures mean, and where they stop:
   that no merge commit names is unknown. The per-assignee limit is not
   checked, because the logs don't name an assignee.
 - **Trend** compares with the median of earlier periods, each cut at the same
-  point as the running one. With fewer than two it says so.
+  point as the running one. With fewer than two it says so. Shipped changes,
+  per-change figures and the title share are compared only over repositories
+  that can be counted in every one of those periods, so they can differ from
+  the figures at the top of the page.
+- **The grid** has a column per day, or per hour when the period is shorter
+  than two days.
 
 Anything that can't be measured prints as `unknown`, never as 0.
 
