@@ -138,6 +138,17 @@ leaves them out says how many. A dollar figure is never silently wrong. The
 pseudo-model `<synthetic>` that Claude Code logs for local turns is
 zero-cost.
 
+### Known gap
+
+Claude Code also logs its own running cost per session (`cost-state`). Over
+the 30 days before 2026-12-20, 328 of 855 comparable sessions matched burn to
+the cent. In 517 burn was lower, by 3.2% in total; in the other 10 Claude
+Code's own figure was lower, mostly in long-lived sessions. The rates agree
+(within 0.2% on the same tokens). The missing part is tokens, mostly fresh
+input, that never appear in the transcript. The likely cause, not confirmed,
+is calls Claude Code makes without logging them. Treat burn's totals as
+slightly low.
+
 ## Updating prices
 
 Rates live in `burn_cli/pricing.json` ($ per million tokens). Every entry
