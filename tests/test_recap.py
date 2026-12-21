@@ -337,6 +337,11 @@ class World(unittest.TestCase):
         self.assertEqual(rows["output_per_change"]["change"], 0)
         self.assertIn("In the 1 repository whose changes can be counted in every period (1 left out)", recap.render_text(r))
 
+    def test_a_share_that_rounds_to_no_change_has_no_sign(self):
+        row = {"format": "share", "value": 0.118, "median": 0.121, "change": None}
+        self.assertEqual(recap.change_words(row), "0 points")
+        self.assertEqual(recap.change_words(dict(row, value=0.15)), "+3 points")
+
     def test_a_shallow_clone_is_missing_history_not_zero_changes(self):
         for i, days in enumerate((15, 8, 2, 1)):
             self.repo.merge(f"feat/{i}", "Add", NOW - timedelta(days=days))

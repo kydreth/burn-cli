@@ -494,7 +494,8 @@ def trend_words(row):
 
 def change_words(row):
     if row["format"] == "share" and row["value"] is not None and row["median"] is not None:
-        return f"{(row['value'] - row['median']) * 100:+.0f} points"
+        points = round((row["value"] - row["median"]) * 100)
+        return f"{points:+d} points" if points else "0 points"
     if row["change"] is None:
         return ""
     return f"{row['change']:+.0%}" if abs(row["change"]) >= 0.005 else "0%"
