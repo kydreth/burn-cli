@@ -1244,7 +1244,20 @@ def main():
                     help="Exit 1 and print a warning when today's spend exceeds USD (for cron/launchd)")
     ap.add_argument("--config",   type=str, default=None,
                     help=f"Config file (default: {default_config_path()})")
+    ap.add_argument("--recap",    action="store_true",
+                    help="Show one work period: a day grid, what shipped, waiting, open work and the trend")
+    ap.add_argument("--style",    type=str, default=None, metavar="NAME",
+                    help="Recap preset: xp, sprint or flowwip (default: the config file's, else xp)")
+    ap.add_argument("--day",      type=str, default=None, metavar="YYYY-MM-DD",
+                    help="With --recap: zoom the grid into one day")
+    ap.add_argument("--html",     type=str, default=None, metavar="PATH",
+                    help="With --recap: write the recap to PATH as one self-contained page")
     args = ap.parse_args()
+
+    if not args.recap and (args.style or args.day or args.html):
+        ap.error("--style, --day and --html need --recap")
+    if args.recap and (args.watch or args.since or args.all_time):
+        ap.error("--recap takes its period from the config, not from --watch, --since or --all-time")
 
     global CONFIG, REDACT
     CONFIG = load_config(args.config)
@@ -1254,6 +1267,10 @@ def main():
     if not projects_dir.exists():
         print(f"No Claude projects directory found at {projects_dir}", file=sys.stderr)
         sys.exit(1)
+
+    if args.recap:
+        from burn_cli import recap
+        sys.exit(recap.run(args, projects_dir))
 
     if args.since:
         try:
