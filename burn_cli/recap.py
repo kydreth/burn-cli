@@ -23,6 +23,10 @@ from burn_cli.recap_settings import (SettingsError, Zone, calendar_periods, pars
 MAX_ROWS = 10
 # How far back "last N shipped" looks for its changes, in days.
 SHIPPED_LOOKBACK_DAYS = 30
+# A period shorter than this is shown by the hour: by the day it is one or two columns.
+HOURS_BELOW_DAYS = 2
+# More columns than this are drawn as plain shades, without a number in each cell.
+MAX_NUMBERED_COLUMNS = 16
 
 # ── Figures ───────────────────────────────────────────────────────────────────
 
@@ -67,40 +71,63 @@ class Data:
         self.countable = {d for d in self.used if repos[d]["countable"]}
 
 
-def shipped_figures(data, start, end, messages):
-    """Changes that reached main, and what one cost.
+def countable_in(data, d, start, end):
+    """Can every change this repository shipped in the period be counted?"""
+    r = data.repos[d]
+    if d not in data.countable or (r["history_from"] or 0) > start:
+        return False
+    return len(_between(r["changes"], start, end)) >= len(_between(r["unmarked"], start, end, when=lambda t: t))
 
-    Per-change figures only use repositories whose changes can be counted, for
-    the tokens as well as for the changes.
-    """
+
+def per_change_figures(data, start, end, messages, basis):
+    """Tokens, cost and fix share per change, all taken from the same repositories."""
+    changes = [c for c in _between(data.changes, start, end) if c[2] in basis]
+    u = _usage(m for m in messages if data.where.get(m[4]) in basis)
+    rework = sum(bool(scan.REWORK.match(title)) for _, title, _ in changes)
+    n = len(changes)
+    priced = u["cost_usd"] or not u["unpriced_tokens"]
+    unmarked = sum(len(_between(data.repos[d]["unmarked"], start, end, when=lambda t: t)) for d in basis)
+    return {"changes": n if basis else None, "is_lower_bound": bool(unmarked), "output_tokens": u["output_tokens"], "rework": rework if n else None,
+            "rework_share": rework / n if n else None,
+            "output_tokens_per_change": u["output_tokens"] / n if n else None,
+            "cost_per_change_usd": u["cost_usd"] / n if n and priced else None,
+            "unpriced_tokens": u["unpriced_tokens"]}
+
+
+def coverage(data, periods, basis):
+    """How many repositories that moved in these periods the basis holds, and how many it leaves out."""
+    moved = set()
+    for d in data.used:
+        r = data.repos[d]
+        for start, end in periods:
+            if (_between(r["changes"], start, end)
+                    or _between(r["unmarked"] + r["unmarked_by_others"], start, end, when=lambda t: t)
+                    or (r["history_from"] or 0) > start):
+                moved.add(d)
+    # Commits by others alone are not a change of yours in a repository that is counted.
+    held = {d for d in basis if any(_between(data.repos[d]["changes"], *p) for p in periods)}
+    return {"repos": len(held), "left_out": len(moved - basis)}
+
+
+def shipped_figures(data, start, end, messages):
+    """Changes that reached main in the period, whichever repository they are in."""
     changes = _between(data.changes, start, end)
     unmarked = {d: n for d in data.used
                 for n in [len(_between(data.repos[d]["unmarked"], start, end, when=lambda t: t))] if n}
     slugs = {data.repos[d]["slug"] for d in data.used - data.countable} - {""}
     linked = sum(1 for (slug, _), ts in data.logs["links"].items() if slug in slugs and start < ts <= end)
-    out = {"count": None, "commits_without_record": sum(unmarked.values()), "repos_without_record": len(unmarked),
-           "commits_by_others": sum(len(_between(data.repos[d]["unmarked_by_others"], start, end, when=lambda t: t))
-                                    for d in data.used),
-           "requests_linked_there": linked, "rework": None, "rework_share": None,
-           "output_tokens_per_change": None, "cost_per_change_usd": None, "cost_per_change_unpriced_tokens": 0,
-           "by_project": {}}
-    if not data.used or (not changes and (unmarked or out["commits_by_others"])):
+    others = sum(len(_between(data.repos[d]["unmarked_by_others"], start, end, when=lambda t: t)) for d in data.used)
+    short = any((data.repos[d]["history_from"] or 0) > start for d in data.used)
+    out = {"count": None, "is_lower_bound": bool(unmarked or short),
+           "commits_without_record": sum(unmarked.values()), "repos_without_record": len(unmarked),
+           "commits_by_others": others, "requests_linked_there": linked, "by_project": {}}
+    if not data.used or (not changes and (unmarked or others or short)):
         return out  # nothing that could be counted: unknown, not zero
     out["count"] = len(changes)
     for _, title, d in changes:
         row = out["by_project"].setdefault(data.repo_project[d], {"count": 0, "rework": 0})
         row["count"] += 1
         row["rework"] += bool(scan.REWORK.match(title))
-    if changes:
-        out["rework"] = sum(r["rework"] for r in out["by_project"].values())
-        out["rework_share"] = out["rework"] / len(changes)
-    counted = sum(1 for _, _, d in changes if d in data.countable)
-    if counted:
-        u = _usage(m for m in messages if data.where.get(m[4]) in data.countable)
-        out["output_tokens_per_change"] = u["output_tokens"] / counted
-        if u["cost_usd"] or not u["unpriced_tokens"]:
-            out["cost_per_change_usd"] = u["cost_usd"] / counted
-        out["cost_per_change_unpriced_tokens"] = u["unpriced_tokens"]
     return out
 
 
@@ -143,6 +170,14 @@ def day_grid(data, zone, start, end, phase_of):
     return grid(data, _between(data.messages, start, end), [zone.start(d) for d in days], labels)
 
 
+def hour_grid(data, zone, start, end, phase_of):
+    first = zone.local(start).replace(minute=0, second=0, microsecond=0).timestamp()
+    edges = [first + 3600 * i for i in range(int((end - first) // 3600) + 1)]
+    labels = [{"date": f"{t:%Y-%m-%d}", "label": f"{t:%a} {t:%H:%M}", "phase": phase_of.get(t.weekday())}
+              for t in map(zone.local, edges)]
+    return grid(data, _between(data.messages, start, end), edges, labels)
+
+
 def zoom_grid(data, zone, day, parts, now):
     start, end = zone.start(day), zone.start(day + timedelta(days=1))
     edges = [start + (end - start) * i / parts for i in range(parts)]
@@ -172,40 +207,46 @@ def open_work(data, start, end):
     return out
 
 
-# key, label, format, how to read it from a period's figures
+# key, label, format, how to read it from a period's figures.
 TREND = (
     ("output_tokens", "Output tokens", "tokens", lambda f: f["usage"]["output_tokens"]),
     ("cost", "Cost", "usd", lambda f: f["usage"]["cost_usd"]),
-    ("shipped", "Shipped changes", "count", lambda f: f["shipped"]["count"]),
     ("days", "Days in the period", "days", lambda f: f["days"]),
-    ("output_per_change", "Output tokens per change", "tokens", lambda f: f["shipped"]["output_tokens_per_change"]),
-    ("cost_per_change", "Cost per change", "usd", lambda f: f["shipped"]["cost_per_change_usd"]),
-    ("rework_share", "Titles starting with fix or revert", "share", lambda f: f["shipped"]["rework_share"]),
     ("wait_same_day", "Waiting on you, same day (median)", "time",
      lambda f: (f["waiting"]["same_day"] or {}).get("median_s")),
     ("wait_overnight", "Waiting on you, overnight (median)", "time",
      lambda f: (f["waiting"]["overnight"] or {}).get("median_s")),
 )
-_LOWER_BOUND = {"shipped": lambda f: f["shipped"]["commits_without_record"]}
+# These only mean something over the same repositories in every period.
+TREND_SAME_REPOS = (
+    ("shipped", "Shipped changes", "count", lambda f: f["same_repos"]["changes"]),
+    ("output_per_change", "Output tokens per change", "tokens", lambda f: f["same_repos"]["output_tokens_per_change"]),
+    ("cost_per_change", "Cost per change", "usd", lambda f: f["same_repos"]["cost_per_change_usd"]),
+    ("rework_share", "Titles starting with fix or revert", "share", lambda f: f["same_repos"]["rework_share"]),
+)
 _UNPRICED = {"cost": lambda f: f["usage"]["unpriced_tokens"],
-             "cost_per_change": lambda f: f["shipped"]["cost_per_change_unpriced_tokens"]}
+             "cost_per_change": lambda f: f["same_repos"]["unpriced_tokens"]}
 
 
 def trend(current, earlier, by_changes):
     out = []
-    for key, label, fmt, read in TREND:
+    for key, label, fmt, read in TREND + TREND_SAME_REPOS:
         if key == ("shipped" if by_changes else "days"):
             continue  # fixed by the way the period is cut
         past = [read(f) for f in earlier]
         past = [v for v in past if v is not None]
         value = read(current)
         median = statistics.median(past) if len(past) >= 2 else None
+        unpriced = _UNPRICED.get(key, lambda f: 0)
         out.append({"key": key, "label": label, "format": fmt, "value": value, "median": median,
                     "earlier": past, "change": (value - median) / median if value is not None and median else None,
-                    "unpriced_tokens": _UNPRICED[key](current) if key in _UNPRICED else 0,
-                    "is_lower_bound": bool(key in _LOWER_BOUND and _LOWER_BOUND[key](current)),
-                    "median_is_lower_bound": any(m[key](f) for m in (_UNPRICED, _LOWER_BOUND) if key in m for f in earlier),
-                    "none": key.startswith("wait_") and current["waiting"]["known"] and value is None})
+                    "same_repos": any(key == t[0] for t in TREND_SAME_REPOS),
+                    "unpriced_tokens": unpriced(current),
+                    "is_lower_bound": key == "shipped" and current["same_repos"]["is_lower_bound"],
+                    "median_is_lower_bound": any(map(unpriced, earlier)) or (
+                        key == "shipped" and any(f["same_repos"]["is_lower_bound"] for f in earlier)),
+                    "none": value is None and bool(current["waiting"]["known"] if key.startswith("wait_")
+                                                   else current["same_repos"]["changes"] == 0 and key != "cost")})
     return out
 
 
@@ -217,19 +258,28 @@ def build(settings, data, zone, now, floor, day=None):
     else:
         periods = calendar_periods(settings, zone, now)
 
+    oldest = data.logs["oldest"]
+    kept = [periods[0]] + [p for p in periods[1:] if oldest is not None and oldest <= p[0]]
+    here = {d for d in data.used if countable_in(data, d, *periods[0])}
+    same = {d for d in here if all(countable_in(data, d, *p) for p in kept)}
+
     def figures(start, end):
         msgs = _between(data.messages, start, end)
+        shipped = shipped_figures(data, start, end, msgs)
+        by_basis = [per_change_figures(data, start, end, msgs, basis) for basis in (here, same)]
+        if shipped["count"] == 0:
+            for b in by_basis:
+                b["changes"] = 0  # known to be none, even with no repository to count in
         return {"start": zone.local(start).isoformat(timespec="minutes"),
                 "end": zone.local(end).isoformat(timespec="minutes"),
                 "days": (end - start) / 86400, "usage": _usage(msgs),
-                "shipped": shipped_figures(data, start, end, msgs),
+                "shipped": shipped, "counted": by_basis[0], "same_repos": by_basis[1],
                 "waiting": waiting_figures(data, zone, start, end)}
 
     start, end = periods[0]
     current = figures(start, end)
-    oldest = data.logs["oldest"]
-    kept = [p for p in periods[1:] if oldest is not None and oldest <= p[0]]
-    earlier = [figures(*p) for p in kept]
+    earlier = [figures(*p) for p in kept[1:]]
+    counted = dict(current["counted"], **coverage(data, kept[:1], here))
     want = settings["sections"]
     sprint = sprint_at(settings, zone.day(now))
     day = parse_date("--day", day) if day else None
@@ -238,9 +288,11 @@ def build(settings, data, zone, now, floor, day=None):
 
     g = None
     if day:
-        g = zoom_grid(data, zone, day, settings["day_parts"], now)
+        g = dict(zoom_grid(data, zone, day, settings["day_parts"], now), unit="part")
     elif "grid" in want:
-        g = day_grid(data, zone, start, end, settings["_phase_of"])
+        unit = "hour" if end - start < HOURS_BELOW_DAYS * 86400 else "day"
+        g = (hour_grid if unit == "hour" else day_grid)(data, zone, start, end, settings["_phase_of"])
+        g["unit"] = unit
     phases = None
     if settings["phases"] and not day:
         phases = {name: _usage(m for m in _between(data.messages, start, end)
@@ -259,11 +311,13 @@ def build(settings, data, zone, now, floor, day=None):
         "sprint": sprint and {k: v.isoformat() if hasattr(v, "isoformat") else v for k, v in sprint.items()},
         "day": day.isoformat() if day else None,
         "usage": current["usage"], "grid": g, "phases": phases,
-        "shipped": current["shipped"], "waiting": current["waiting"],
+        "shipped": current["shipped"], "counted": counted, "waiting": current["waiting"],
         "wip": dict(open_work(data, start, end), limits=settings["wip"]) if "wip" in want and not day else None,
         "trend": {"earlier_periods": len(earlier), "asked_for": settings["compare"],
-                  "rows": trend(current, earlier, by_changes)} if "trend" in want else None,
+                  "same_repos": coverage(data, kept, same), "rows": trend(current, earlier, by_changes)} if "trend" in want else None,
         "main_branches": sorted(ages, key=lambda a: -(a["age_s"] or 0)),
+        "short_histories": [{"project": data.repo_project[d], "from": zone.day(data.repos[d]["history_from"]).isoformat()}
+                            for d in sorted(data.used) if (data.repos[d]["history_from"] or 0) > kept[-1][0]],
         "output_tokens_without_repo": lost["output_tokens"],
         "sections": [] if day else want,
     }
@@ -281,6 +335,7 @@ def apply_redaction(report):
     if report["wip"]:
         names(report["wip"]["open"])
     names(report["main_branches"])
+    names(report["short_histories"])
     for r in report["main_branches"]:
         r["ref"] = burn.redact(r["ref"])
     by = report["shipped"]["by_project"]
@@ -341,14 +396,25 @@ def sprint_words(s):
 def shipped_count(sh):
     if sh["count"] is None:
         return "unknown"
-    return f"{sh['count']}+" if sh["commits_without_record"] else str(sh["count"])
+    return f"{sh['count']}+" if sh["is_lower_bound"] else str(sh["count"])
 
 
-def per_change(sh, key):
-    if sh[key] is None and sh["count"] == 0:
+def per_change(counted, key):
+    if counted[key] is None and counted["changes"] == 0:
         return "none shipped"
     kind = "usd" if "cost" in key else "tokens"
-    return fmt(sh[key], kind, sh["cost_per_change_unpriced_tokens"] if kind == "usd" else 0)
+    return fmt(counted[key], kind, counted["unpriced_tokens"] if kind == "usd" else 0)
+
+
+def basis_words(b):
+    return plural(b["repos"], "repository", "repositories") + (f", {b['left_out']} left out" if b["left_out"] else "")
+
+
+def same_repos_words(b):
+    if not b["repos"]:
+        return "No repository's changes can be counted in every period" + (f" ({b['left_out']} left out)" if b["left_out"] else "")
+    return (f"In the {plural(b['repos'], 'repository', 'repositories')} whose changes can be counted in every period"
+            + (f" ({b['left_out']} left out)" if b["left_out"] else ""))
 
 
 def plural(n, one, many=None):
@@ -370,7 +436,15 @@ def notes(r):
                 text += (f" The logs first link {plural(sh['requests_linked_there'], 'merge request')} there in this period, "
                          "merged or not.")
             out.append(text)
-        elif sh["count"] is None and sh["commits_by_others"]:
+        for x in r["short_histories"]:
+            out.append(f"The local history of {x['project']} starts on {date_words(x['from'])} (a shallow clone). "
+                       "What it shipped before that is unknown, so it is left out of any figure that reaches further back.")
+        c = r["counted"]
+        if c["changes"] and (c["left_out"] or c["output_tokens"] != r["usage"]["output_tokens"]):
+            out.append(f"Per-change figures and the fix or revert share use only repositories whose changes can be counted: "
+                       f"{burn.fmt_tokens(c['output_tokens'])} of the {burn.fmt_tokens(r['usage']['output_tokens'])} output "
+                       f"tokens and {c['changes']} of the {shipped_count(sh)} changes.")
+        if sh["count"] is None and sh["commits_by_others"] and not sh["commits_without_record"]:
             out.append(f"Main only moved through {plural(sh['commits_by_others'], 'commit')} with no merge record, "
                        "under another address than your git user.email.")
         old = next((a for a in r["main_branches"] if a["age_s"] is not None), None)
@@ -447,11 +521,12 @@ def render_text(r):
         out.extend(["", c(burn.CYAN, title)])
 
     g = r["grid"]
-    if g and r["day"]:
-        head("OUTPUT TOKENS THROUGH THE DAY")
+    numbered = g and g["unit"] != "part" and len(g["columns"]) <= MAX_NUMBERED_COLUMNS
+    if g and not numbered:
+        head("OUTPUT TOKENS THROUGH THE DAY" if r["day"] else f"OUTPUT TOKENS BY {g['unit'].upper()}")
         top = max([x for row in g["rows"] for x in row["cells"]] or [0])
         cols = g["columns"]
-        step = max(1, len(cols) // 8)
+        step = max(1, len(cols) // (8 if g["unit"] == "part" else 4))
         ruler = "".join(cols[i]["label"].ljust(step) for i in range(0, len(cols), step))[:len(cols) + 5]
         out.append(" " * 26 + c(G, ruler))
         for row in g["rows"] + [g["total"]]:
@@ -459,10 +534,11 @@ def render_text(r):
             marks = "".join(_SHADES[0 if not v else 1 + min(3, int(4 * v / (high + 1)))] for v in row["cells"])
             out.append(f"  {_pad(row['project'], 22)}  {marks}  {burn.fmt_tokens(row['output_tokens']):>7}")
     elif g and g["rows"]:
-        head("OUTPUT TOKENS BY DAY")
+        head(f"OUTPUT TOKENS BY {g['unit'].upper()}")
         if any(x["phase"] for x in g["columns"]):
             out.append(" " * 26 + "".join(_pad(x["phase"] or "", 6).rjust(8) for x in g["columns"]))
-        out.append(" " * 26 + c(G, "".join(x["label"].rjust(8) for x in g["columns"]) + "   total  cost"))
+        out.append(" " * 26 + c(G, "".join((x["label"][-5:] if g["unit"] == "hour" else x["label"]).rjust(8)
+                                           for x in g["columns"]) + "   total  cost"))
         for row in g["rows"] + [g["total"]]:
             name = f"other ({row['projects']})" if "projects" in row else row["project"]
             cells = "".join((burn.fmt_tokens(v) if v else "·").rjust(8) for v in row["cells"])
@@ -478,13 +554,16 @@ def render_text(r):
     for section in r["sections"]:
         if section == "shipped":
             head("SHIPPED CHANGES")
-            out.append(f"  {shipped_count(sh)} shipped   {per_change(sh, 'output_tokens_per_change')} output tokens each   "
-                       f"{per_change(sh, 'cost_per_change_usd')} each")
+            out.append(f"  {shipped_count(sh)} shipped")
+            out.append(f"  {per_change(r['counted'], 'output_tokens_per_change')} output tokens and "
+                       f"{per_change(r['counted'], 'cost_per_change_usd')} per change ({basis_words(r['counted'])})")
             for name, v in sorted(sh["by_project"].items(), key=lambda kv: -kv[1]["count"])[:MAX_ROWS]:
                 out.append(f"  {_pad(name, 24)}{v['count']:>8}")
         elif section == "rework":
             head("TITLES STARTING WITH FIX OR REVERT")
-            out.append(f"  {fmt(sh['rework_share'], 'share')}" + (f" ({sh['rework']} of {sh['count']})" if sh["count"] else ""))
+            k = r["counted"]
+            out.append(f"  {per_change(k, 'rework_share') if k['rework_share'] is None else fmt(k['rework_share'], 'share')}"
+                       + (f" ({k['rework']} of {k['changes']}; {basis_words(k)})" if k["changes"] else ""))
         elif section == "waiting":
             head("WAITING ON YOU")
             for label, w in waiting_rows(r["waiting"]):
@@ -501,8 +580,10 @@ def render_text(r):
                 out.append(c(G, f"  and {len(r['wip']['open']) - MAX_ROWS} more"))
         elif section == "trend":
             t = r["trend"]
-            head(f"AGAINST THE MEDIAN OF {t['earlier_periods']} EARLIER")
-            for row in t["rows"]:
+            head(f"AGAINST THE MEDIAN OF {plural(t['earlier_periods'], 'earlier period').upper()}")
+            for i, row in enumerate(t["rows"]):
+                if row["same_repos"] and not t["rows"][i - 1]["same_repos"]:
+                    out.append(c(G, f"  {same_repos_words(t['same_repos'])}:"))
                 out.append(f"  {_pad(row['label'], 38)}{value_words(row):>12}"
                            f"{trend_words(row):>20}{change_words(row):>12}")
     n = notes(r)
@@ -531,8 +612,11 @@ p{margin:0}.soft{color:var(--soft)}
 .tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:16px;margin-top:20px}
 .tiles .card{margin:0;padding:16px 20px}
 .big{font-size:26px;font-weight:600;line-height:1.25}
-.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;margin-top:16px}
-.two .card{margin:0}
+.pair{display:grid;grid-template-columns:repeat(auto-fit,minmax(340px,1fr));gap:16px;margin-top:16px;align-items:start}
+.pair .card{margin:0}
+@media (min-width:1000px){.pair.narrow-first{grid-template-columns:minmax(330px,1fr) 2fr}}
+.pair.narrow-first .card:only-child{grid-column:1/-1}
+th.group{padding-top:18px;white-space:normal}
 table{border-collapse:collapse;width:100%}
 th,td{text-align:right;padding:6px 8px;font-variant-numeric:tabular-nums;white-space:nowrap}
 th{font-weight:500;color:var(--soft);font-size:13px}
@@ -571,13 +655,14 @@ def _cell(v, top, text, tip):
 
 
 def _html_grid(r):
-    e, g, zoom = html.escape, r["grid"], bool(r["day"])
+    e, g = html.escape, r["grid"]
+    zoom = g["unit"] == "part" or len(g["columns"]) > MAX_NUMBERED_COLUMNS
     if not g["rows"]:
         return '<section class="card"><h2>Output tokens</h2><p>No tokens logged.</p></section>'
     cols, out = g["columns"], []
-    out.append(f'<section class="card"><h2>Output tokens by {"time of day" if zoom else "day"}</h2>'
+    out.append(f'<section class="card"><h2>Output tokens by {"time of day" if r["day"] else g["unit"]}</h2>'
                f'<table class="grid{" zoom" if zoom else ""}"><thead>')
-    if not zoom and any(x["phase"] for x in cols):
+    if not zoom and g["unit"] == "day" and any(x["phase"] for x in cols):
         out.append("<tr><th>Phase</th>" + "".join(f'<th class="d">{e(x["phase"] or "")}</th>' for x in cols)
                    + "<th></th><th></th></tr>")
     if zoom:
@@ -606,8 +691,9 @@ def _html_grid(r):
 
 def render_html(r):
     e, sh = html.escape, r["shipped"]
-    tile = lambda label, big, small="": (f'<div class="card"><p class="soft">{e(label)}</p><p class="big">{e(big)}</p>'
-                                         f'<p class="soft">{e(small)}</p></div>')
+    k = r["counted"]
+    tile = lambda label, big, *small: (f'<div class="card"><p class="soft">{e(label)}</p><p class="big">{e(big)}</p>'
+                                       + "".join(f'<p class="soft">{e(x)}</p>' for x in small if x) + "</div>")
     title = date_words(r["day"]) if r["day"] else r["style_name"]
     out = [f'<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">'
            f"<title>{e(title)} recap</title><style>{_css()}</style></head><body><main><header><h1>{e(title)}</h1>"]
@@ -620,21 +706,21 @@ def render_html(r):
         u, tiles = r["usage"], []
         tiles.append(tile("Output tokens", burn.fmt_tokens(u["output_tokens"]), usd(u["cost_usd"], u["unpriced_tokens"])))
         if "shipped" in r["sections"]:
-            tiles.append(tile("Shipped changes", shipped_count(sh), "not all can be counted" if sh["commits_without_record"] else ""))
-            tiles.append(tile("Per shipped change", per_change(sh, "output_tokens_per_change"),
-                              f"output tokens, {per_change(sh, 'cost_per_change_usd')}" if sh["count"] else ""))
+            tiles.append(tile("Shipped changes", shipped_count(sh), "not all can be counted" if sh["is_lower_bound"] else ""))
+            tiles.append(tile("Per shipped change", per_change(k, "output_tokens_per_change"),
+                              *((f"output tokens, {per_change(k, 'cost_per_change_usd')}", basis_words(k)) if k["changes"] else ())))
         if "rework" in r["sections"]:
-            tiles.append(tile("Fix or revert titles", fmt(sh["rework_share"], "share"),
-                              f"{sh['rework']} of {sh['count']}" if sh["count"] else ""))
+            tiles.append(tile("Fix or revert titles", "none shipped" if k["changes"] == 0 else fmt(k["rework_share"], "share"),
+                              *((f"{k['rework']} of {k['changes']} changes", basis_words(k)) if k["changes"] else ())))
         out.append(f'<div class="tiles">{"".join(tiles)}</div>')
     if r["grid"]:
         out.append(_html_grid(r))
-    cards, wide = [], []
+    lists, side = [], []
     for section in r["sections"]:
         if section == "shipped" and sh["by_project"]:
             rows = "".join(f"<tr><td>{e(n)}</td><td>{v['count']}</td><td>{v['rework']}</td></tr>" for n, v in
                            sorted(sh["by_project"].items(), key=lambda kv: -kv[1]["count"])[:MAX_ROWS])
-            cards.append('<section class="card"><h2>What shipped</h2><table><thead><tr><th>Project</th><th>Changes</th>'
+            lists.append('<section class="card"><h2>What shipped</h2><table><thead><tr><th>Project</th><th>Changes</th>'
                          f"<th>Fix or revert</th></tr></thead><tbody>{rows}</tbody></table></section>")
         elif section == "waiting":
             rows = "".join(f"<tr><td>{label}</td><td>{w['count']}</td><td>{span(w['median_s']) if w['count'] else ''}</td>"
@@ -643,7 +729,7 @@ def render_html(r):
                     f'<tbody>{rows}</tbody></table><p class="soft" style="margin-top:12px">From a chat finishing its turn to '
                     "the next message you typed there. Overnight waits cross midnight. Totals add up chats that waited "
                     "at the same time.</p>") if rows else "<p>unknown</p>"
-            cards.append(f'<section class="card"><h2>Waiting on you</h2>{body}</section>')
+            side.insert(0, f'<section class="card"><h2>Waiting on you</h2>{body}</section>')
         elif section == "wip":
             w, body = r["wip"], ""
             n, limit = len(w["open"]), w["limits"]["doing_total"]
@@ -653,17 +739,22 @@ def render_html(r):
                         f'<b style="left:{100 * limit / full:.1f}%"></b></div>')
             shown = "".join(f"<tr><td>{e(b['project'])}</td><td><code>{e(b['branch'])}</code></td></tr>" for b in w["open"][:MAX_ROWS])
             more = f'<p class="soft" style="margin-top:8px">and {n - MAX_ROWS} more</p>' if n > MAX_ROWS else ""
-            cards.append(f'<section class="card"><h2>Open work</h2><p>{e(wip_words(w))}</p>{body}<table><tbody>{shown}</tbody>'
+            lists.append(f'<section class="card"><h2>Open work</h2><p>{e(wip_words(w))}</p>{body}<table><tbody>{shown}</tbody>'
                          f"</table>{more}</section>")
         elif section == "trend":
             t = r["trend"]
-            rows = "".join(f"<tr><td>{e(x['label'])}</td><td>{e(value_words(x))}</td>"
-                           f"<td>{e(trend_words(x))}</td><td>{e(change_words(x))}</td></tr>" for x in t["rows"])
-            wide.append(f'<section class="card"><h2>Against earlier periods</h2><table><thead><tr><th></th><th>This period</th>'
+            rows = ""
+            for i, x in enumerate(t["rows"]):
+                if x["same_repos"] and not t["rows"][i - 1]["same_repos"]:
+                    rows += f'<tr><th class="group" colspan="4">{e(same_repos_words(t["same_repos"]))}</th></tr>'
+                rows += (f"<tr><td>{e(x['label'])}</td><td>{e(value_words(x))}</td>"
+                         f"<td>{e(trend_words(x))}</td><td>{e(change_words(x))}</td></tr>")
+            side.append(f'<section class="card"><h2>Against earlier periods</h2><table><thead><tr><th></th><th>This period</th>'
                          f"<th>Median of {t['earlier_periods']}</th><th>Change</th></tr></thead><tbody>{rows}</tbody></table></section>")
-    if cards:
-        out.append(f'<div class="two">{"".join(cards)}</div>')
-    out.extend(wide)
+    if lists:
+        out.append(f'<div class="pair">{"".join(lists)}</div>')
+    if side:
+        out.append(f'<div class="pair{" narrow-first" if "waiting" in r["sections"] else ""}">{"".join(side)}</div>')
     n = notes(r)
     if n:
         out.append('<section class="card"><h2>Not in these figures</h2><ul>' + "".join(f"<li>{e(x)}</li>" for x in n) + "</ul></section>")

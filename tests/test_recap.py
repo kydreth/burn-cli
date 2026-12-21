@@ -79,6 +79,8 @@ class Settings(unittest.TestCase):
         self.bad("recap.phases.build", {"phases": {"build": "monday"}})
         self.bad("recap.phases.review", {"phases": {"build": ["mon"], "review": ["monday"]}})
         self.bad("recap.iterations.anchor", {"style": "sprint"})
+        with self.assertRaisesRegex(SettingsError, '"anchor": "YYYY-MM-DD"'):
+            resolve_settings({}, "sprint")
         self.bad("recap.iterations.anchor", {"iterations": dict(SPRINT, anchor="2026-01-06")})
         self.bad("recap.iterations.length_days", {"iterations": {"starts_on": "monday", "anchor": "2026-01-05"}})
         self.bad("recap", [])
@@ -251,15 +253,17 @@ class World(unittest.TestCase):
         self.chat("a", [x for i in range(4) for x in self.turn(NOW - timedelta(hours=i + 1))])
         r = self.report()
         sh = r["shipped"]
-        self.assertEqual((sh["count"], sh["rework"], sh["output_tokens_per_change"]), (2, 1, 2000))
-        self.assertAlmostEqual(sh["cost_per_change_usd"], r["usage"]["cost_usd"] / 2)
+        k = r["counted"]
+        self.assertEqual((sh["count"], k["rework"], k["output_tokens_per_change"], k["repos"], k["left_out"]), (2, 1, 2000, 1, 0))
+        self.assertAlmostEqual(k["cost_per_change_usd"], r["usage"]["cost_usd"] / 2)
 
     def test_fast_forward_only_is_unknown_not_zero(self):
         self.repo.commit("feat: straight to main", NOW - timedelta(days=1))
         self.chat("a", self.turn(NOW - timedelta(hours=1)))
-        sh = self.report()["shipped"]
+        r = self.report()
+        sh = r["shipped"]
         self.assertIsNone(sh["count"])
-        self.assertIsNone(sh["output_tokens_per_change"])
+        self.assertIsNone(r["counted"]["output_tokens_per_change"])
         self.assertEqual((sh["commits_without_record"], sh["commits_by_others"]), (1, 0))
         self.repo.git("config", "user.email", "someone.else@example.com")
         r = self.report()
@@ -291,8 +295,62 @@ class World(unittest.TestCase):
             self.chat("a", self.turn(NOW - timedelta(hours=1)) + self.turn(NOW - timedelta(hours=2), model="made-up-1"))
             r = self.report()
         self.assertEqual(r["usage"]["unpriced_tokens"], 1100)
-        self.assertEqual(r["shipped"]["cost_per_change_unpriced_tokens"], 1100)
+        self.assertEqual(r["counted"]["unpriced_tokens"], 1100)
         self.assertIn("+ 1K unpriced", recap.render_html(r))
+
+    def other_repo(self, name="other"):
+        return Repo(self.root / "git" / name)
+
+    def in_repo(self, repo, *days_ago):
+        return [x for d in days_ago for x in self.turn(NOW - timedelta(days=d, hours=1), cwd=str(repo.path))]
+
+    def test_share_and_per_change_leave_out_repos_that_cannot_be_counted(self):
+        self.repo.merge("feat/a", "Add a", NOW - timedelta(days=1))
+        self.repo.merge("feat/b", "fix: b", NOW - timedelta(days=1))
+        ff = self.other_repo()
+        ff.merge("fix/c", "fix: c", NOW - timedelta(days=2))
+        for i in range(3):
+            ff.commit(f"fix: straight to main {i}", NOW - timedelta(days=1))
+        self.chat("a", self.in_repo(self.repo, 0) + self.in_repo(ff, 0, 0, 0))
+        r = self.report()
+        k = r["counted"]
+        self.assertEqual((r["shipped"]["count"], k["changes"], k["rework_share"], k["output_tokens_per_change"]), (3, 2, .5, 500))
+        self.assertEqual((k["repos"], k["left_out"]), (1, 1))
+        for out in (recap.render_text(r), recap.render_html(r)):
+            self.assertIn("1 repository, 1 left out", out)
+            self.assertIn("1K of the 4K output tokens and 2 of the 3+ changes", out)
+
+    def test_trend_uses_the_same_repos_in_every_period(self):
+        # `other` merges with a record this week but went fast-forward before.
+        other = self.other_repo()
+        for week in range(3):
+            self.repo.merge(f"feat/{week}", "Add", NOW - timedelta(days=7 * week + 1))
+        for i in range(4):
+            other.merge(f"fix/{i}", "fix: x", NOW - timedelta(days=1))
+        other.commit("straight to main", NOW - timedelta(days=8))
+        self.chat("a", self.in_repo(self.repo, 0, 7, 14, 21) + self.in_repo(other, 0, 7, 7, 7, 14))
+        r = self.report(compare=2)
+        rows = {x["key"]: x for x in r["trend"]["rows"]}
+        self.assertEqual((r["counted"]["changes"], r["counted"]["repos"]), (5, 2))
+        self.assertEqual(r["trend"]["same_repos"], {"repos": 1, "left_out": 1})
+        self.assertEqual([rows[k]["value"] for k in ("shipped", "output_per_change", "rework_share")], [1, 1000, 0])
+        self.assertEqual(rows["output_per_change"]["change"], 0)
+        self.assertIn("In the 1 repository whose changes can be counted in every period (1 left out)", recap.render_text(r))
+
+    def test_a_shallow_clone_is_missing_history_not_zero_changes(self):
+        for i, days in enumerate((15, 8, 2, 1)):
+            self.repo.merge(f"feat/{i}", "Add", NOW - timedelta(days=days))
+        clone = self.root / "git" / "clone"
+        subprocess.run(("git", "clone", "-q", "--depth", "2", f"file://{self.repo.path}", str(clone)), check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.chat("a", [x for d in (0, 7, 14, 21) for x in self.turn(NOW - timedelta(days=d, hours=1), cwd=str(clone))])
+        r = self.report(compare=2)
+        self.assertEqual((r["shipped"]["count"], r["shipped"]["is_lower_bound"]), (1, True))
+        self.assertEqual((r["counted"]["repos"], r["counted"]["left_out"]), (0, 1))
+        rows = {x["key"]: x for x in r["trend"]["rows"]}
+        self.assertIsNone(rows["shipped"]["value"])
+        self.assertIsNone(rows["output_per_change"]["change"])
+        self.assertIn("starts on Mon Jan 12 (a shallow clone)", recap.render_text(r))
 
     def test_open_work_sees_merges_and_squashes(self):
         when = NOW - timedelta(days=1)
@@ -366,6 +424,13 @@ class World(unittest.TestCase):
         self.chat("a", self.turn(NOW - timedelta(hours=1)))
         r = self.report("flowwip", period="last 2 shipped")
         self.assertEqual((r["shipped"]["count"], r["period"]["start"][:10]), (2, "2026-01-11"))
+        self.assertEqual(r["grid"]["unit"], "day")
+        self.repo.merge("feat/5", "Add 5", NOW - timedelta(hours=6))
+        r = self.report("flowwip", period="last 1 shipped")  # one day: 12:00 to 12:00
+        self.assertEqual((r["grid"]["unit"], len(r["grid"]["columns"])), ("hour", 25))
+        self.assertEqual(r["grid"]["columns"][0]["label"], "Tue 12:00")
+        self.assertEqual(r["grid"]["total"]["cells"][23], 1000)
+        self.assertIn("Output tokens by hour", recap.render_html(r))
         r = self.report("flowwip")
         self.assertFalse(r["period"]["complete"])
         self.assertIn("Fewer changes than", recap.render_text(r))

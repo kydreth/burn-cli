@@ -167,7 +167,8 @@ def resolve_settings(overrides=None, style=None):
         _whole("recap.iterations.length_days", it["length_days"], 1, 60)
         first = _weekday("recap.iterations.starts_on", it["starts_on"])
         if it.get("anchor") is None:
-            _bad("recap.iterations.anchor", "sprints need the first day of any one sprint, like \"2026-01-05\"")
+            _bad("recap.iterations.anchor", "sprints need a start date. Set it in the config file to the first day of any "
+                                            "one sprint: {\"recap\": {\"iterations\": {\"anchor\": \"YYYY-MM-DD\"}}}")
         s["_anchor"] = parse_date("recap.iterations.anchor", it["anchor"])
         if s["_anchor"].weekday() != first:
             _bad("recap.iterations.anchor",

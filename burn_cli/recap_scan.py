@@ -92,7 +92,7 @@ def scan_file(job):
             ts = _epoch(obj.get("timestamp"))
             if ts is None:
                 continue
-            if first_ts is None:
+            if first_ts is None or ts < first_ts:
                 first_ts = ts
             kind = obj.get("type")
             if kind == "pr-link":
@@ -277,14 +277,23 @@ def read_repo(gitdir, since):
     me = (git(root, "config", "user.email") or "").strip().lower()
     url = (git(root, "config", "remote.origin.url") or "").strip()
     log = git(root, "log", "--first-parent", f"--since={int(since)}",
-              "--format=%P%x1f%ct%x1f%ae%x1f%s%x1f%b%x1e", ref)
+              "--format=%H%x1f%P%x1f%ct%x1f%ae%x1f%s%x1f%b%x1e", ref)
     if log is None:
         return None
-    changes, unmarked, others = [], [], []
+    try:
+        cut = set((Path(gitdir) / "shallow").read_text().split())
+    except OSError:
+        cut = set()
+    changes, unmarked, others, history_from = [], [], [], None
     for rec in log.split("\x1e"):
         if not rec.strip():
             continue
-        parents, when, author, subject, body = rec.lstrip("\n").split("\x1f", 4)
+        sha, parents, when, author, subject, body = rec.lstrip("\n").split("\x1f", 5)
+        if sha in cut:
+            # A shallow clone stops here. What came before is missing, not absent,
+            # and this commit can't be read either: its parents are cut off.
+            history_from = int(when)
+            continue
         change = read_change(parents.split(), subject, body, main)
         if change:
             changes.append((int(when), change[0], change[1]))
@@ -302,6 +311,7 @@ def read_repo(gitdir, since):
         "root": root, "gitdir": gitdir, "ref": ref, "main": main, "updated": updated, "local_only": not ref.startswith("refs/remotes/"),
         "slug": re.sub(r"\.git$", "", re.split(r"[:/]", re.sub(r"^\w+://", "", url), maxsplit=1)[-1]) if url else "",
         "changes": changes, "unmarked": unmarked, "unmarked_by_others": others,
+        "history_from": history_from,
         # Fast-forward merges leave no record, so a repository that mostly
         # works that way can't be counted in changes at all.
         "countable": bool(changes) and len(changes) >= len(unmarked),
@@ -347,6 +357,8 @@ def branch_states(repo, names):
                     GIT_ALTERNATE_OBJECT_DIRECTORIES=str(Path(repo["gitdir"]) / "objects")) or "").strip()
         if tree and tree == main_tree:
             return "shipped"
+        if git(root, "merge-base", ref, sha) is None:
+            return "unknown"  # no common history here, as in a shallow clone
         left = git(root, "cherry", ref, sha)
         if left is not None and not any(ln.startswith("+") for ln in left.splitlines()):
             return "shipped"
