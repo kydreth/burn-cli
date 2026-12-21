@@ -48,6 +48,10 @@ burn [options]
 | `--watch` / `-w` | off | Auto-refresh the dashboard |
 | `--interval N` | 15 | Refresh interval in seconds (with `--watch`) |
 | `--project NAME` | all | Only sessions whose project name contains NAME |
+| `--recap` | off | One work period: day grid, shipped changes, waiting, open work, trend (see [Recap](#recap)) |
+| `--style NAME` | `xp` | With `--recap`: preset `xp`, `sprint` or `flowwip` |
+| `--day YYYY-MM-DD` | none | With `--recap`: zoom the grid into one day |
+| `--html PATH` | none | With `--recap`: write one self-contained page instead of printing |
 | `--config PATH` | `~/.config/burn/config.json` | Optional config file (see below) |
 
 ### Examples
@@ -97,6 +101,74 @@ red ≥ $20.
 
 **ALL SESSIONS** — with `--sessions`: date, project, branch, cost, turns
 (`+Nag` = rolled-up subagents), cache hit rate, model.
+
+## Recap
+
+```bash
+burn --recap                                # the last 7 days
+burn --recap --style flowwip                # since the last 20 shipped changes
+burn --recap --day 2026-01-14               # one day, by the hour
+burn --recap --redact --html recap.html     # a page to share; --json also works
+```
+
+Three presets ship with it. A preset is only a set of defaults: any setting
+can be changed in the config file, under `recap`.
+
+| Style | Period | Sprints | Limits (per assignee / open) | Earlier periods |
+|---|---|---|---|---|
+| `xp` Continuous pull | `last 7 days` | none | 3 / 6 | 3 |
+| `sprint` Sprints | `current sprint` | 10 working days from Monday | 3 / 5 | 2 |
+| `flowwip` WIP-limited flow | `last 20 shipped` | none | 1 / 4 | 3 |
+
+```json
+{
+  "recap": {
+    "style": "sprint",
+    "iterations": { "length_days": 10, "starts_on": "monday", "anchor": "2026-01-05" },
+    "phases": { "build": ["sat", "sun", "mon"], "review": ["tue", "wed", "thu", "fri"] }
+  }
+}
+```
+
+| Setting | Values |
+|---|---|
+| `style` | `xp`, `sprint`, `flowwip`. `--style` wins over the file |
+| `period` | `last N days`, `this week`, `current sprint`, `last N shipped` |
+| `time_zone` | `UTC`, `UTC-5`, or a name like `Europe/Paris` (names need Python 3.9). Default: this computer's zone. The rest of burn uses UTC days |
+| `week_starts` | First day of `this week` |
+| `iterations` | `length_days` (working days), `starts_on`, and `anchor`, the first day of any one sprint. `null` turns sprints off. The `sprint` style needs an `anchor` |
+| `wip` | `per_assignee`, `doing_total` |
+| `phases` | Names for groups of weekdays, shown over the grid with their totals |
+| `day_parts` | 24 to 96 columns for `--day` |
+| `compare` | 0 to 12 earlier periods |
+| `sections` | Any of `grid`, `shipped`, `rework`, `waiting`, `wip`, `trend` |
+
+An unknown setting or a bad value stops the run with an error that names it.
+
+What the figures mean, and where they stop:
+
+- **Shipped changes** come from the first-parent history of each repository's
+  main branch: merge commits, and squash commits marked `(#12)` or `See merge
+  request`. All authors count. burn never fetches, and the recap says how old
+  the oldest local copy is. A fast-forward merge leaves no record, so those
+  commits are reported apart and the count reads `127+`. Per-change figures
+  use only repositories where at least half of what you put on main has a
+  merge record.
+- **Fix or revert titles** is the share of shipped changes whose title starts
+  with that word. It is not a count of defects.
+- **Waiting on you** runs from a chat finishing its turn to the next message
+  you typed in it. Messages from other sessions, hooks and scheduled tasks
+  don't count. A wait that crosses midnight is listed as overnight. Older
+  Claude Code versions didn't log who sent a message; those are left out.
+- **Open work** is branches used in the period whose work is not on main. A
+  squash or rebase is recognised by content, so a squashed branch can still
+  look open if main later changed the same lines. A branch that is gone and
+  that no merge commit names is unknown. The per-assignee limit is not
+  checked, because the logs don't name an assignee.
+- **Trend** compares with the median of earlier periods, each cut at the same
+  point as the running one. With fewer than two it says so.
+
+Anything that can't be measured prints as `unknown`, never as 0.
 
 ## How costs are calculated
 
@@ -241,7 +313,11 @@ written to stdout only; warnings go to stderr.
 Session logs live at `~/.claude/projects/<project-slug>/<session-id>.jsonl`.
 burn reads metadata fields only (`timestamp`, `usage`, `model`, `cwd`,
 `gitBranch`, message and request ids) plus, when `--tasks` is given, the first
-user prompt. Nothing is stored or transmitted.
+user prompt. `--recap` also looks at how each user message begins, to tell what
+you typed from what the app added, and runs read-only `git` commands in the
+repositories named in the logs. It never shows message text or change titles.
+Nothing is stored, except the page you ask for with `--html`, and nothing is
+transmitted.
 
 ## Development
 

@@ -35,7 +35,7 @@ vulnerability classes reported against that category, and their status here:
 
 | Class | Applies? | Status here |
 |---|---|---|
-| Shell command extraction feeding an execution path | No | No subprocess execution or command parsing anywhere |
+| Shell command extraction feeding an execution path | No | Commands in the logs are never parsed or run. `--recap` runs `git` itself, with fixed arguments (finding 12) |
 | Native database driver vulnerabilities | No | No database; plain JSON lines |
 | Unvalidated currency-conversion API | No | No currency conversion |
 | Formula injection in CSV export | No | No CSV export; `--json` emits JSON only |
@@ -127,6 +127,19 @@ The repository ships no agent configuration, hooks, or issue-tracker
 metadata. Agent configuration is kept outside version control, so a clone
 never runs commands on session start.
 
+### 12. `--recap` runs git in folders named by the logs — Mitigated
+
+`cwd` values from the session logs choose which repositories are read, so a
+forged log line could point burn at a repository someone else prepared.
+
+**Fix:** git is started without a shell, and log content is never passed as an
+argument other than the folder. Commands only read refs and history. The
+file-system monitor and signature programs are switched off, transports are
+refused and lazy fetching is disabled, so nothing is downloaded. `merge-tree`
+writes its objects to a temporary folder instead of the repository. Git itself
+refuses repositories owned by another user. A merge driver set in a
+repository's own config can still run during `merge-tree`.
+
 ---
 
 ## Summary
@@ -144,3 +157,4 @@ never runs commands on session start.
 | 9 | Race on active session files | Informational | Acceptable |
 | 10 | First prompt visible in dashboard | Low (privacy) | Mitigated — off by default, `--redact` |
 | 11 | Executable hooks in repo | — | Policy — none shipped |
+| 12 | `--recap` runs git in logged folders | Low | Mitigated: read only, offline |
