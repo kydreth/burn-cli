@@ -23,6 +23,19 @@ from burn_cli import recap, recap_scan as scan  # noqa: E402
 from burn_cli.recap_settings import (PRESETS, SettingsError, Zone, calendar_periods, resolve_settings,  # noqa: E402
                                      shipped_periods, sprint_at)
 
+_DATA = tempfile.TemporaryDirectory()
+
+
+def setUpModule():
+    # Nothing a test runs may write to the real data folder.
+    os.environ["XDG_DATA_HOME"] = _DATA.name
+
+
+def tearDownModule():
+    os.environ.pop("XDG_DATA_HOME", None)
+    _DATA.cleanup()
+
+
 NOW = datetime(2026, 1, 14, 12, 0, tzinfo=timezone.utc)  # a Wednesday
 SPRINT = {"length_days": 10, "starts_on": "monday", "anchor": "2026-01-05"}
 USAGE = {"input_tokens": 100, "output_tokens": 1000, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0}
@@ -205,9 +218,10 @@ class World(unittest.TestCase):
         self.repo = Repo(self.root / "git" / "demo")
         self.cwd = str(self.repo.path)
         self.n = 0
-        clock = mock.patch.object(cb, "_now", lambda: NOW)
-        clock.start()
-        self.addCleanup(clock.stop)
+        for patch in (mock.patch.object(cb, "_now", lambda: NOW),
+                      mock.patch.object(recap.history, "cleanup_days", lambda: 30)):
+            patch.start()
+            self.addCleanup(patch.stop)
 
     def turn(self, ts, branch="main", cwd=None, model=MODEL, stop="end_turn"):
         self.n += 1
@@ -224,7 +238,7 @@ class World(unittest.TestCase):
 
     def report(self, style=None, day=None, project=None, **over):
         settings = resolve_settings(dict({"time_zone": "UTC", "compare": 0}, **over), style)
-        return recap.make_report(settings, self.projects, project, day)
+        return recap.make_report(settings, self.projects, project, day, self.root / "data")
 
     def test_waiting_ignores_other_sessions_and_unfinished_turns(self):
         t = NOW - timedelta(hours=8)
@@ -337,10 +351,73 @@ class World(unittest.TestCase):
         self.assertEqual(rows["output_per_change"]["change"], 0)
         self.assertIn("In the 1 repository whose changes can be counted in every period (1 left out)", recap.render_text(r))
 
+    def week_of_work(self, monday):
+        """A merge with a fix title, two turns and one wait in the week starting `monday`."""
+        self.repo.merge(f"fix/{monday:%m%d}", "fix: x", monday + timedelta(hours=10))
+        self.repo.merge(f"feat/{monday:%m%d}", "Add", monday + timedelta(hours=11))
+        t = monday + timedelta(hours=9)
+        self.chat(f"w{monday:%m%d}", self.turn(t, cwd=self.cwd) + self.typed(t + timedelta(hours=1))
+                  + self.turn(t + timedelta(hours=2)))
+
+    def test_a_past_period_survives_its_logs(self):
+        midnight = NOW.replace(hour=0)  # whole days only, so logs and day files cover the same time
+        monday = midnight - timedelta(days=2)
+        for week in range(3):
+            self.week_of_work(monday - timedelta(days=7 * week))
+        self.chat("w1228", self.turn(monday - timedelta(days=21)))  # the logs reach back past the oldest week
+        with mock.patch.object(cb, "_now", lambda: midnight):
+            before = self.report(compare=2)
+            # Claude Code deletes the two older weeks' logs; only the day files remain.
+            for name in (f"w{monday - timedelta(days=7 * week):%m%d}" for week in (1, 2)):
+                (self.projects / "-git-demo" / f"{name}.jsonl").unlink()
+            (self.projects / "-git-demo" / "w1228.jsonl").unlink()
+            with mock.patch.object(recap.history, "cleanup_days", lambda: 3):
+                after = self.report(compare=2)
+                gone = recap.make_report(resolve_settings({"time_zone": "UTC", "compare": 2}), self.projects, None,
+                                         None, self.root / "empty")
+        self.assertEqual([p["source"] for p in before["trend"]["periods"]], ["logs"] * 3)
+        self.assertEqual([p["source"] for p in after["trend"]["periods"]], ["logs", "history", "history"])
+        rows = lambda r: [(x["key"], x["value"], x["median"], x["change"]) for x in r["trend"]["rows"]]
+        self.assertEqual(rows(after), rows(before))
+        self.assertEqual(after["trend"]["periods"][1]["output_tokens"], 2000)
+        self.assertEqual(after["trend"]["periods"][1]["changes"], 2)
+        self.assertIn("2 earlier periods come from burn's day files", recap.render_text(after))
+        self.assertEqual((gone["trend"]["earlier_periods"], gone["trend"]["left_out"]), (0, 2))
+        self.assertIn("2 earlier periods are left out", recap.render_text(gone))
+        with mock.patch.object(recap.history, "cleanup_days", lambda: 3):
+            noon = self.report(compare=2)  # mid-day: day files have no hours, so whole days are compared
+        self.assertEqual((noon["trend"]["whole_days"], noon["trend"]["from_history"]), (True, 2))
+        self.assertIn("Whole days through Tue Jan 13", recap.render_text(noon))
+
     def test_a_share_that_rounds_to_no_change_has_no_sign(self):
         row = {"format": "share", "value": 0.118, "median": 0.121, "change": None}
         self.assertEqual(recap.change_words(row), "0 points")
         self.assertEqual(recap.change_words(dict(row, value=0.15)), "+3 points")
+
+    def test_a_day_file_is_small_and_holds_no_text(self):
+        self.week_of_work(NOW.replace(hour=0) - timedelta(days=9))
+        self.report()
+        files = sorted((self.root / "data" / "UTC").glob("*.json"))
+        self.assertEqual(len(files), 9)  # every finished day from the oldest log on, quiet ones too
+        busy = (self.root / "data" / "UTC" / "2026-01-05.json").read_text()
+        self.assertLess(len(busy), 1024)
+        for word in ("secret prompt text", "fix: x", "fix/", "feat/", "Add", str(self.root), "dev@example.com"):
+            self.assertNotIn(word, busy)
+        rec = json.loads(busy)
+        self.assertEqual(rec["rows"][0]["output_tokens"], 2000)
+        self.assertEqual(rec["rows"][0]["waits_same_day"], [3600])
+        self.assertEqual(list(rec["repos"].values())[0]["changes"], 2)
+        before = {f.name: f.stat().st_mtime_ns for f in files}
+        self.report()
+        self.assertEqual({f.name: f.stat().st_mtime_ns for f in files}, before)  # unchanged days are not rewritten
+
+    def test_day_files_never_go_inside_a_repository(self):
+        self.week_of_work(NOW.replace(hour=0) - timedelta(days=9))
+        settings = resolve_settings({"time_zone": "UTC", "compare": 0})
+        r = recap.make_report(settings, self.projects, None, None, self.repo.path / "data")
+        self.assertFalse((self.repo.path / "data").exists())
+        self.assertIn("No day files are saved", recap.render_text(r))
+        self.assertNotIn(str(self.repo.path), recap.render_text(recap.apply_redaction(r)))
 
     def test_a_shallow_clone_is_missing_history_not_zero_changes(self):
         for i, days in enumerate((15, 8, 2, 1)):

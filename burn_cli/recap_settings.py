@@ -244,20 +244,24 @@ def sprint_at(settings, day):
     }
 
 
+def calendar_first(settings, zone, now):
+    """(first day of the current period, its length in days, today)."""
+    kind = settings["_period"]
+    today = zone.day(now)
+    if kind[0] == "days":
+        return today - timedelta(days=kind[1] - 1), kind[1], today
+    if kind[0] == "week":
+        return today - timedelta(days=(today.weekday() - settings["_week_starts"]) % 7), 7, today
+    return sprint_at(settings, today)["start"], sprint_span(settings["iterations"]["length_days"]), today
+
+
 def calendar_periods(settings, zone, now):
     """[current, previous, ...] as (start, end) epochs, for calendar periods.
 
     The current period is still running, so each earlier one is cut at the same
     point: three days into this week is compared with three days of last week.
     """
-    kind = settings["_period"]
-    today = zone.day(now)
-    if kind[0] == "days":
-        first, span = today - timedelta(days=kind[1] - 1), kind[1]
-    elif kind[0] == "week":
-        first, span = today - timedelta(days=(today.weekday() - settings["_week_starts"]) % 7), 7
-    else:
-        first, span = sprint_at(settings, today)["start"], sprint_span(settings["iterations"]["length_days"])
+    first, span, today = calendar_first(settings, zone, now)
     into_day = now - zone.start(today)
     out = []
     for i in range(settings["compare"] + 1):

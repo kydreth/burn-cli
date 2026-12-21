@@ -168,7 +168,10 @@ What the figures mean, and where they stop:
   that no merge commit names is unknown. The per-assignee limit is not
   checked, because the logs don't name an assignee.
 - **Trend** compares with the median of earlier periods, each cut at the same
-  point as the running one. With fewer than two it says so. Shipped changes,
+  point as the running one. With fewer than two it says so. When an earlier
+  period comes from day files (below), the trend compares whole days up to
+  yesterday instead, and says so. A table lists each period compared and
+  where its figures came from. Shipped changes,
   per-change figures and the title share are compared only over repositories
   that can be counted in every one of those periods, so they can differ from
   the figures at the top of the page.
@@ -176,6 +179,26 @@ What the figures mean, and where they stop:
   than two days.
 
 Anything that can't be measured prints as `unknown`, never as 0.
+
+### History
+
+Claude Code deletes a chat's log 30 days after its last activity (its
+`cleanupPeriodDays` setting, which burn reads). So that a page can still
+compare with older periods, each `--recap` run saves one file per finished
+day whose logs are still whole, in `$XDG_DATA_HOME/burn/history/<zone>/`
+(by default `~/.local/share/burn/history/`), one folder per time zone. A day
+file holds totals and counts only: tokens and cost per project, the wait
+times in seconds, and per repository the number of changes, fix or revert
+titles and commits without a merge record. A repository is named by a hash
+of its path. No prompt, message text, change title, branch name or path is
+saved. A day is a few kilobytes; the busiest seen so far was 9 KB. burn rewrites a day only when its
+totals changed, and refuses to save inside a git repository.
+
+Day files start on the day of the oldest log, so days before you used Claude
+Code here stay unknown rather than counting as quiet days. An earlier period
+is read from day files only when every one of its days has one; otherwise it
+is left out, and the page says how many were. Delete the folder to start
+over.
 
 ## How costs are calculated
 
@@ -323,8 +346,8 @@ burn reads metadata fields only (`timestamp`, `usage`, `model`, `cwd`,
 user prompt. `--recap` also looks at how each user message begins, to tell what
 you typed from what the app added, and runs read-only `git` commands in the
 repositories named in the logs. It never shows message text or change titles.
-Nothing is stored, except the page you ask for with `--html`, and nothing is
-transmitted.
+It stores the day files described under [History](#history), and the page you
+ask for with `--html`. Nothing is transmitted.
 
 ## Development
 

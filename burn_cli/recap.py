@@ -16,9 +16,9 @@ from datetime import timedelta
 from pathlib import Path
 
 import burn_cli as burn
-from burn_cli import recap_scan as scan
-from burn_cli.recap_settings import (SettingsError, Zone, calendar_periods, parse_date, resolve_settings,
-                                     shipped_periods, sprint_at, sprint_span)
+from burn_cli import recap_history as history, recap_scan as scan
+from burn_cli.recap_settings import (SettingsError, Zone, calendar_first, calendar_periods, parse_date,
+                                     resolve_settings, shipped_periods, sprint_at)
 
 MAX_ROWS = 10
 # How far back "last N shipped" looks for its changes, in days.
@@ -62,7 +62,7 @@ class Data:
         # Named after the repository, so a `cd` into a subfolder isn't a new row.
         self.project = [self.repo_project.get(where.get(i)) or burn.project_name(cwd or None, "(unknown folder)")
                         for i, (cwd, _) in enumerate(logs["places"])]
-        want = (project or "").lower()
+        want = self.want = (project or "").lower()
         keep = [want in name.lower() for name in self.project]
         self.messages = [m for m in logs["messages"] if keep[m[4]]]
         self.waits = [w for w in logs["waits"] if keep[w[2]]]
@@ -94,18 +94,30 @@ def per_change_figures(data, start, end, messages, basis):
             "unpriced_tokens": u["unpriced_tokens"]}
 
 
-def coverage(data, periods, basis):
-    """How many repositories that moved in these periods the basis holds, and how many it leaves out."""
-    moved = set()
+def coverage(data, periods, basis, records=()):
+    """How many repositories that moved in these periods the basis holds, and how many it leaves out.
+
+    `basis` holds repository roots; `records` are history days read for other periods.
+    """
+    moved, held = set(), set()
     for d in data.used:
         r = data.repos[d]
         for start, end in periods:
             if (_between(r["changes"], start, end)
                     or _between(r["unmarked"] + r["unmarked_by_others"], start, end, when=lambda t: t)
                     or (r["history_from"] or 0) > start):
-                moved.add(d)
-    # Commits by others alone are not a change of yours in a repository that is counted.
-    held = {d for d in basis if any(_between(data.repos[d]["changes"], *p) for p in periods)}
+                moved.add(history.repo_key(r["root"]))
+            # Commits by others alone are not a change of yours in a repository that is counted.
+            if history.repo_key(r["root"]) in basis and _between(r["changes"], start, end):
+                held.add(history.repo_key(r["root"]))
+    for rec in records:
+        for root, x in rec["repos"].items():
+            if data.want not in x["project"].lower():
+                continue
+            if x["changes"] or x["unmarked"] or x["unmarked_by_others"] or x["history_cut"]:
+                moved.add(root)
+            if root in basis and x["changes"]:
+                held.add(root)
     return {"repos": len(held), "left_out": len(moved - basis)}
 
 
@@ -250,36 +262,108 @@ def trend(current, earlier, by_changes):
     return out
 
 
-def build(settings, data, zone, now, floor, day=None):
+def finished_day_periods(settings, zone, now):
+    """[current, previous, ...] cut after the last finished day, for the trend.
+
+    Days read back from history files have no hours, so the trend compares
+    whole days only: the days of this period up to yesterday with the same
+    days of each earlier one. Empty when today is the period's first day.
+    """
+    first, span, today = calendar_first(settings, zone, now)
+    done = (today - first).days
+    if done < 1:
+        return []
+    return [(zone.start(first - timedelta(days=i * span)), zone.start(first - timedelta(days=i * span - done)))
+            for i in range(settings["compare"] + 1)]
+
+
+def period_days(zone, start, end):
+    first = zone.day(start + 1)
+    return [first + timedelta(days=i) for i in range((zone.day(end - 1) - first).days + 1)]
+
+
+def build(settings, data, zone, now, floor, day=None, store=None, complete_from=None):
+    """Everything the outputs show. `complete_from`: logs before it may be partly deleted."""
     by_changes = settings["_period"][0] == "shipped"
     complete = True
     if by_changes:
         periods, complete = shipped_periods(settings, [w for w, _, _ in data.changes], now, floor)
     else:
         periods = calendar_periods(settings, zone, now)
-
+    complete_from = floor if complete_from is None else complete_from
     oldest = data.logs["oldest"]
-    kept = [periods[0]] + [p for p in periods[1:] if oldest is not None and oldest <= p[0]]
-    here = {d for d in data.used if countable_in(data, d, *periods[0])}
-    same = {d for d in here if all(countable_in(data, d, *p) for p in kept)}
+    root_of = {d: history.repo_key(r["root"]) for d, r in data.repos.items()}
+    dir_of = {root: d for d, root in root_of.items()}
+    roots = lambda dirs: {root_of[d] for d in dirs}
+    dirs = lambda rts: {dir_of[r] for r in rts if r in dir_of}
+
+    def plan(compared):
+        """Where each earlier period comes from: the logs while they are whole,
+        then burn's own day files. Otherwise it is left out."""
+        sources, missing = [], 0
+        for p in compared[1:]:
+            if p[0] >= complete_from and oldest is not None and oldest <= p[0]:
+                sources.append(("logs", p, None))
+                continue
+            # A day file covers a whole day, so it can only fill a period that ends at midnight.
+            whole = not by_changes and p[1] == zone.start(zone.day(p[1]))
+            records = [store.read(d) for d in period_days(zone, *p)] if store and whole else [None]
+            if all(records):
+                sources.append(("history", p, records))
+            else:
+                missing += 1
+        return sources, missing
+
+    trend_periods = periods
+    sources, missing = plan(periods)
+    if not by_changes and (missing or any(s[0] != "logs" for s in sources)):
+        # Day files have no hours: compare whole days, if that brings more back.
+        days = finished_day_periods(settings, zone, now)
+        whole = plan(days)
+        if days and len(whole[0]) > len(sources):
+            trend_periods, (sources, missing) = days, whole
+    from_history = [r for s in sources if s[0] == "history" for r in s[2]]
+
+    def horizon(root):
+        if root in dir_of:
+            return dir_of[root] in data.countable
+        xs = [rec["repos"][root] for rec in from_history if root in rec["repos"]]
+        return sum(x["changes"] for x in xs) > 0 and sum(x["changes"] for x in xs) >= sum(x["unmarked"] for x in xs)
+
+    def countable_src(root, src):
+        if src[0] == "logs":
+            return root in dir_of and countable_in(data, dir_of[root], *src[1])
+        return history.countable(src[2], root, horizon)
+
+    here = roots(d for d in data.used if countable_in(data, d, *periods[0]))
+    trend_here = roots(d for d in data.used if trend_periods and countable_in(data, d, *trend_periods[0]))
+    same = {r for r in trend_here if all(countable_src(r, s) for s in sources)}
 
     def figures(start, end):
         msgs = _between(data.messages, start, end)
         shipped = shipped_figures(data, start, end, msgs)
-        by_basis = [per_change_figures(data, start, end, msgs, basis) for basis in (here, same)]
+        by_basis = [per_change_figures(data, start, end, msgs, dirs(b)) for b in (here, same)]
         if shipped["count"] == 0:
             for b in by_basis:
                 b["changes"] = 0  # known to be none, even with no repository to count in
         return {"start": zone.local(start).isoformat(timespec="minutes"),
                 "end": zone.local(end).isoformat(timespec="minutes"),
-                "days": (end - start) / 86400, "usage": _usage(msgs),
+                "days": (end - start) / 86400, "usage": _usage(msgs), "source": "logs",
                 "shipped": shipped, "counted": by_basis[0], "same_repos": by_basis[1],
                 "waiting": waiting_figures(data, zone, start, end)}
 
+    def earlier_figures(src):
+        kind, (s, e), records = src
+        if kind == "logs":
+            return figures(s, e)
+        return dict(history.figures(records, same, data.want, horizon), source="history",
+                    start=zone.local(s).isoformat(timespec="minutes"), end=zone.local(e).isoformat(timespec="minutes"))
+
     start, end = periods[0]
     current = figures(start, end)
-    earlier = [figures(*p) for p in kept[1:]]
-    counted = dict(current["counted"], **coverage(data, kept[:1], here))
+    trend_now = figures(*trend_periods[0]) if trend_periods else None
+    earlier = [earlier_figures(s) for s in sources]
+    counted = dict(current["counted"], **coverage(data, [periods[0]], here))
     want = settings["sections"]
     sprint = sprint_at(settings, zone.day(now))
     day = parse_date("--day", day) if day else None
@@ -303,6 +387,17 @@ def build(settings, data, zone, now, floor, day=None):
              "age_s": now - r["updated"] if r["updated"] else None}
             for d, r in data.repos.items() if d in active and not r["local_only"] and (r["changes"] or r["unmarked"])]
     lost = _usage(m for m in _between(data.messages, start, end) if m[4] not in data.where)
+    reach = min([p[0] for _, p, _ in sources] + [periods[0][0]])
+    trend_out = None
+    if "trend" in want:
+        trend_out = {"earlier_periods": len(earlier), "asked_for": settings["compare"], "left_out": missing,
+                     "from_history": sum(f["source"] == "history" for f in earlier),
+                     "whole_days": trend_periods is not periods,
+                     "through": zone.local(trend_periods[0][1] - 1).date().isoformat() if trend_periods else None,
+                     "same_repos": coverage(data, [s[1] for s in sources if s[0] == "logs"] + trend_periods[:1], same,
+                                            from_history),
+                     "rows": trend(trend_now, earlier, by_changes) if trend_now else [],
+                     "periods": [period_row(f) for f in ([trend_now] if trend_now else []) + earlier]}
     return {
         "style": settings["style"], "style_name": settings["name"], "summary": settings["summary"],
         "settings": {k: v for k, v in settings.items() if not k.startswith("_") and k not in ("style", "name", "summary")},
@@ -313,14 +408,22 @@ def build(settings, data, zone, now, floor, day=None):
         "usage": current["usage"], "grid": g, "phases": phases,
         "shipped": current["shipped"], "counted": counted, "waiting": current["waiting"],
         "wip": dict(open_work(data, start, end), limits=settings["wip"]) if "wip" in want and not day else None,
-        "trend": {"earlier_periods": len(earlier), "asked_for": settings["compare"],
-                  "same_repos": coverage(data, kept, same), "rows": trend(current, earlier, by_changes)} if "trend" in want else None,
+        "trend": trend_out,
         "main_branches": sorted(ages, key=lambda a: -(a["age_s"] or 0)),
         "short_histories": [{"project": data.repo_project[d], "from": zone.day(data.repos[d]["history_from"]).isoformat()}
-                            for d in sorted(data.used) if (data.repos[d]["history_from"] or 0) > kept[-1][0]],
+                            for d in sorted(data.used) if (data.repos[d]["history_from"] or 0) > reach],
         "output_tokens_without_repo": lost["output_tokens"],
         "sections": [] if day else want,
+        "history": None,
     }
+
+
+def period_row(f):
+    s = f["same_repos"]
+    return {"start": f["start"], "end": f["end"], "source": f["source"], "output_tokens": f["usage"]["output_tokens"],
+            "cost_usd": f["usage"]["cost_usd"], "unpriced_tokens": f["usage"]["unpriced_tokens"],
+            "changes": s["changes"], "changes_lower_bound": s["is_lower_bound"],
+            "output_tokens_per_change": s["output_tokens_per_change"]}
 
 
 def apply_redaction(report):
@@ -340,6 +443,9 @@ def apply_redaction(report):
         r["ref"] = burn.redact(r["ref"])
     by = report["shipped"]["by_project"]
     report["shipped"]["by_project"] = {burn.redact(k): v for k, v in by.items()}
+    if (report.get("history") or {}).get("refused_inside"):
+        report["history"]["refused_inside"] = burn.redact(report["history"]["refused_inside"])
+        report["history"]["folder"] = burn.redact(report["history"]["folder"])
     return report
 
 
@@ -463,7 +569,41 @@ def notes(r):
                        "exist here and no merge commit names them: shipped under another name, or dropped.")
         out.append(f"The limit of {r['wip']['limits']['per_assignee']} per assignee is not checked: "
                    "the logs don't say who a branch is assigned to.")
+    t, h = r["trend"], r["history"] or {}
+    if t and t["from_history"]:
+        out.append(f"{plural(t['from_history'], 'earlier period')} {'comes' if t['from_history'] == 1 else 'come'} from "
+                   f"burn's day files in {h.get('folder', 'its data folder')}, because Claude Code has deleted "
+                   f"{'its' if t['from_history'] == 1 else 'their'} logs (it keeps logs for {h.get('keeps_logs_days', 30)} days).")
+    if t and t["left_out"]:
+        out.append(f"{plural(t['left_out'], 'earlier period')} {'is' if t['left_out'] == 1 else 'are'} left out: Claude Code "
+                   f"has deleted part of {'its' if t['left_out'] == 1 else 'their'} logs (it keeps logs for "
+                   f"{h.get('keeps_logs_days', 30)} days), and burn saved no day files for {'it' if t['left_out'] == 1 else 'them'}.")
+    if h.get("refused_inside"):
+        out.append(f"No day files are saved: {h['folder']} is inside the git repository {h['refused_inside']}.")
     return out
+
+
+def trend_title(t):
+    if not t["whole_days"]:
+        return "Up to now, against the same point of earlier periods."
+    return f"Whole days through {date_words(t['through'])}, against the same days of earlier periods."
+
+
+def compared_words(f):
+    a, b = parse_date("start", f["start"][:10]), parse_date("end", f["end"][:10])
+    if f["start"][11:16] != "00:00" or f["end"][11:16] != "00:00":
+        return f"{date_words(f['start'])} {f['start'][11:16]} to {date_words(f['end'])} {f['end'][11:16]}"
+    last = b - timedelta(days=1)
+    return date_words(f["start"]) if last <= a else f"{date_words(f['start'])} to {date_words(last.isoformat())}"
+
+
+def period_cells(f):
+    changes = "unknown" if f["changes"] is None else f"{f['changes']}{'+' if f['changes_lower_bound'] else ''}"
+    return [compared_words(f), f["source"], burn.fmt_tokens(f["output_tokens"]), usd(f["cost_usd"], f["unpriced_tokens"]),
+            changes, fmt(f["output_tokens_per_change"], "tokens")]
+
+
+PERIOD_HEADS = ["Period", "From", "Output tokens", "Cost", "Changes", "Output per change"]
 
 
 def waiting_rows(w):
@@ -582,11 +722,18 @@ def render_text(r):
         elif section == "trend":
             t = r["trend"]
             head(f"AGAINST THE MEDIAN OF {plural(t['earlier_periods'], 'earlier period').upper()}")
+            out.append(c(G, f"  {trend_title(t)}"))
             for i, row in enumerate(t["rows"]):
                 if row["same_repos"] and not t["rows"][i - 1]["same_repos"]:
                     out.append(c(G, f"  {same_repos_words(t['same_repos'])}:"))
                 out.append(f"  {_pad(row['label'], 38)}{value_words(row):>12}"
                            f"{trend_words(row):>20}{change_words(row):>12}")
+            if t["periods"]:
+                out.append("")
+                out.append(c(G, "  " + _pad(PERIOD_HEADS[0], 38) + "".join(_pad(h, 14) for h in PERIOD_HEADS[1:])))
+                for f in t["periods"]:
+                    cells = period_cells(f)
+                    out.append("  " + _pad(cells[0], 38) + "".join(_pad(x, 14) for x in cells[1:]))
     n = notes(r)
     if n:
         head("NOT IN THESE FIGURES")
@@ -716,7 +863,7 @@ def render_html(r):
         out.append(f'<div class="tiles">{"".join(tiles)}</div>')
     if r["grid"]:
         out.append(_html_grid(r))
-    lists, side = [], []
+    lists, side, after = [], [], []
     for section in r["sections"]:
         if section == "shipped" and sh["by_project"]:
             rows = "".join(f"<tr><td>{e(n)}</td><td>{v['count']}</td><td>{v['rework']}</td></tr>" for n, v in
@@ -750,12 +897,20 @@ def render_html(r):
                     rows += f'<tr><th class="group" colspan="4">{e(same_repos_words(t["same_repos"]))}</th></tr>'
                 rows += (f"<tr><td>{e(x['label'])}</td><td>{e(value_words(x))}</td>"
                          f"<td>{e(trend_words(x))}</td><td>{e(change_words(x))}</td></tr>")
-            side.append(f'<section class="card"><h2>Against earlier periods</h2><table><thead><tr><th></th><th>This period</th>'
-                         f"<th>Median of {t['earlier_periods']}</th><th>Change</th></tr></thead><tbody>{rows}</tbody></table></section>")
+            side.append(f'<section class="card"><h2>Against earlier periods</h2><p class="soft">{e(trend_title(t))}</p>'
+                        f'<table><thead><tr><th></th><th>This period</th><th>Median of {t["earlier_periods"]}</th>'
+                        f"<th>Change</th></tr></thead><tbody>{rows}</tbody></table></section>")
+            if t["periods"]:
+                heads = "".join(f"<th>{h}</th>" for h in PERIOD_HEADS)
+                body = "".join("<tr>" + "".join(f"<td>{e(x)}</td>" for x in period_cells(f)) + "</tr>" for f in t["periods"])
+                after.append(f'<section class="card"><h2>The periods compared</h2><p class="soft">Changes and output per '
+                             f'change count {e(same_repos_words(t["same_repos"]).lower())}.</p>'
+                             f"<table><thead><tr>{heads}</tr></thead><tbody>{body}</tbody></table></section>")
     if lists:
         out.append(f'<div class="pair">{"".join(lists)}</div>')
     if side:
         out.append(f'<div class="pair{" narrow-first" if "waiting" in r["sections"] else ""}">{"".join(side)}</div>')
+    out.extend(after)
     n = notes(r)
     if n:
         out.append('<section class="card"><h2>Not in these figures</h2><ul>' + "".join(f"<li>{e(x)}</li>" for x in n) + "</ul></section>")
@@ -781,7 +936,7 @@ def recap_config(path):
     return cfg.get("recap", {})
 
 
-def make_report(settings, projects_dir, project=None, day=None):
+def make_report(settings, projects_dir, project=None, day=None, history_dir=None):
     zone, now = Zone(settings["_tz"]), burn._now().timestamp()
     if settings["_period"][0] == "shipped":
         floor = now - SHIPPED_LOOKBACK_DAYS * 86400
@@ -789,9 +944,35 @@ def make_report(settings, projects_dir, project=None, day=None):
         floor = calendar_periods(settings, zone, now)[-1][0]
     if day:
         floor = min(floor, zone.start(parse_date("--day", day)))
-    logs = scan.scan_logs(projects_dir, floor)
-    where, repos = scan.scan_git(logs["places"], floor)
-    return build(settings, Data(logs, where, repos, project), zone, now, floor, day)
+    # Claude Code deletes a chat's log this long after its last line, so days
+    # since then are whole in the logs and older ones may not be. Every run
+    # reads that far back, to save each whole day before its logs go.
+    complete_from = zone.start(zone.day(now - history.cleanup_days() * 86400) + timedelta(days=1))
+    logs = scan.scan_logs(projects_dir, min(floor, complete_from))
+    where, repos = scan.scan_git(logs["places"], min(floor, complete_from))
+    store = history.Store(zone, history_dir)
+    written = save_history(store, Data(logs, where, repos), zone, now, complete_from)
+    report = build(settings, Data(logs, where, repos, project), zone, now, floor, day, store, complete_from)
+    report["history"] = {"folder": "~/" + str(store.dir.relative_to(Path.home())) if Path.home() in store.dir.parents
+                         else str(store.dir), "days_written": written, "keeps_logs_days": history.cleanup_days(),
+                         "refused_inside": str(store.refused) if store.refused else None}
+    return report
+
+
+def save_history(store, data, zone, now, start):
+    """Write a file for every finished day whose logs are still whole.
+
+    Not before the oldest log: a day before anyone used Claude Code here is
+    no history, so a page says so rather than counting it as a quiet day.
+    """
+    if data.logs["oldest"] is None:
+        return 0
+    first = max(zone.day(start), zone.day(data.logs["oldest"]))
+    written = 0
+    for i in range((zone.day(now) - first).days):
+        day = first + timedelta(days=i)
+        written += store.write(history.day_record(data, zone, day, _between, scan.REWORK)) is not None
+    return written
 
 
 def run(args, projects_dir):
