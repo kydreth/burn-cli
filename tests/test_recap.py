@@ -39,7 +39,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(resolve_settings()["style"], "xp")
         self.assertIsNone(resolve_settings()["iterations"])
         self.assertEqual(resolve_settings({"iterations": {"anchor": "2026-01-05"}}, "sprint")["_period"], ("sprint",))
-        self.assertEqual(resolve_settings({}, "flowwip")["_period"], ("shipped", 20))
+        self.assertEqual(resolve_settings({}, "flowwip")["_period"], ("shipped", 100))
         self.assertEqual([p["wip"]["doing_total"] for p in PRESETS.values()], [6, 5, 4])
 
     def test_flag_beats_the_file(self):

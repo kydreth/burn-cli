@@ -106,7 +106,7 @@ red ≥ $20.
 
 ```bash
 burn --recap                                # the last 7 days
-burn --recap --style flowwip                # since the last 20 shipped changes
+burn --recap --style flowwip                # since the last 100 shipped changes
 burn --recap --day 2026-01-14               # one day, by the hour
 burn --recap --redact --html recap.html     # a page to share; --json also works
 ```
@@ -118,7 +118,7 @@ can be changed in the config file, under `recap`.
 |---|---|---|---|---|
 | `xp` Continuous pull | `last 7 days` | none | 3 / 6 | 3 |
 | `sprint` Sprints | `current sprint` | 10 working days from Monday | 3 / 5 | 2 |
-| `flowwip` WIP-limited flow | `last 20 shipped` | none | 1 / 4 | 3 |
+| `flowwip` WIP-limited flow | `last 100 shipped` | none | 1 / 4 | 3 |
 
 ```json
 {

@@ -33,7 +33,7 @@ PRESETS = {
     "flowwip": {
         "name": "WIP-limited flow",
         "summary": "No sprints. Strict column limits; pull only when a slot frees up.",
-        "period": "last 20 shipped",
+        "period": "last 100 shipped",
         "iterations": None,
         "wip": {"per_assignee": 1, "doing_total": 4},
         "compare": 3,
